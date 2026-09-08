@@ -85,7 +85,7 @@ TTT_LENGTH=${TTT_LENGTH:-1}
 # ACTOR_STEPS_PER_DRAFT_STEP (k) : 每 k 步搭车训一次 draft（周期是 k，不是 v1/v2 的 k+1）。
 #   不整除只是最后一个不完整周期少训一次 draft，校验只警告不拦截（P0-1）。
 ENABLE_SERIAL_TRAINING=${ENABLE_SERIAL_TRAINING:-True}
-ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}       # 首轮验证默认 30 步（k=5 -> 6 次 draft 训练）
+ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-4}       # 首轮验证默认 30 步（k=5 -> 6 次 draft 训练）
 ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
 
 # ===== V3 采集计划参数（当前为代码默认值，记录在此备查）=====
