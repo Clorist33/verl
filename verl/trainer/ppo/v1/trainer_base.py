@@ -628,8 +628,9 @@ class PPOTrainer(ABC):
     def _is_serial_training_enabled(self) -> bool:
         """判断是否启用串行训练。
 
-        两个开关都要为真才走串行路径：
+        三个条件都要满足才走串行路径：
 
+        - ``trainer.rollout_only`` 为假：纯 rollout 模式不做任何训练（serial-v2 加的）；
         - ``algorithm.eagle3.enable_serial_training``：选择串行而非并行模式；
         - ``actor_rollout_ref.model.eagle3.enable_train``：draft 是否参与训练。
 
@@ -656,6 +657,10 @@ class PPOTrainer(ABC):
         ``draft_steps`` 等属性不存在 → 串行专用 metrics 也必须同步跳过，否则
         AttributeError。
         """
+        # rollout_only 跳过全部训练更新，串行路径的 draft 调用同样无意义（serial-v2 c7c8bcfd）
+        if self.config.trainer.get("rollout_only", False):
+            return False
+
         eagle3_config = self.config.algorithm.get('eagle3', {})
         if not eagle3_config.get('enable_serial_training', False):
             return False
@@ -910,13 +915,12 @@ class PPOTrainer(ABC):
                 with marked_timer("update_critic", timing_raw, color="pink"):
                     batch = self._update_critic(batch, metrics=metrics)
 
-            # 11a. draft teacher 快照：必须在 update_actor **之前**。
+            # 11a. draft policy-owned 权重快照：必须在 update_actor **之前**。
             #      本步采到的 hidden 是 compute_log_prob 那次前向产的，用的是本步
-            #      任何一次 mini-batch 更新**之前**的权重。teacher logits 的算法是
-            #      lm_head @ 已存 hidden，所以 lm_head 必须来自同一批权重。
-            #      放到 update_actor 之后会把「更新后的头」配到「更新前的身体」上，
-            #      这个组合不对应任何真实存在过的模型 —— 而且不报错，只表现为
-            #      接受率不涨。SpeCo 同样把 sync 放在更新之前
+            #      任何一次 mini-batch 更新**之前**的权重。teacher lm_head 和 draft
+            #      token embedding 都必须来自这批权重。放到 update_actor 之后会把
+            #      「更新后的权重」配到「更新前的 hidden」上，这个组合不对应任何
+            #      真实存在过的模型。SpeCo 同样把 sync 放在更新之前
             #      （speco_ray_trainer.py:1891 vs :1895）。
             if train_draft:
                 with marked_timer("draft_teacher_snapshot", timing_raw, color="purple"):
@@ -1481,7 +1485,7 @@ class PPOTrainer(ABC):
             if self.reward_loop_manager.reward_loop_worker_handles is None:
                 self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
-                self.checkpoint_manager.update_weights()
+                self.checkpoint_manager.update_weights(self.global_steps)
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.

@@ -413,6 +413,10 @@ class Eagle3TrainingState:
         # logits from stashed hidden states, refreshed once per draft-training step
         # by refresh_frozen_teacher_head(). None whenever deferred training is off.
         self.frozen_lm_head = None
+        # The draft embedding is frozen (excluded from its optimizer), but it must
+        # still follow the policy snapshot that produced the deferred features.
+        # Set by refresh_frozen_draft_embedding() on each training trigger.
+        self.frozen_embedding_source_step: Optional[int] = None
         # Host-side stash filled during the log-prob forward and drained after
         # update_actor. Lives on the state rather than the model because the
         # producer (_postprocess) and the consumer (the worker) reach it from
@@ -785,6 +789,23 @@ def unwrap_draft(draft_module):
     return m
 
 
+def _cast_draft_export_tensor(tensor: torch.Tensor, dtype=None) -> torch.Tensor:
+    """Cast floating-point draft weights while preserving mapping tensor dtypes.
+
+    ``d2t`` contains full-vocabulary token ids and must remain integer. Casting it
+    through bf16 irreversibly rounds most ids before the vLLM loader converts it
+    back to int64. ``t2d`` is boolean and should likewise stay boolean.
+    """
+    if dtype is not None and tensor.is_floating_point():
+        return tensor.to(dtype)
+    return tensor
+
+
+def _is_shared_draft_weight(name: str) -> bool:
+    """Weights owned by the target model after vLLM EAGLE initialization."""
+    return name == "embed_tokens.weight"
+
+
 def export_draft_weights(state, dtype=None):
     """Yield ``("draft." + name, tensor)`` for every draft parameter + buffer.
 
@@ -808,20 +829,10 @@ def export_draft_weights(state, dtype=None):
     hardware with a real drafter. Vocab-mapping buffers (t2d/d2t) are included so
     the drafter's compression map stays in sync.
     """
-    import logging
-    logger = logging.getLogger(__name__)
-    logger.warning("🔥 export_draft_weights called")
-
     if state is None or not state.enabled:
-        logger.warning("🔥 export_draft_weights: state is None or not enabled, returning early")
         return
 
     draft = unwrap_draft(state.draft_module)
-
-    # Log draft parameter device locations
-    logger.warning("🔥 Draft parameters device locations:")
-    for name, param in list(draft.named_parameters())[:5]:
-        logger.warning(f"   {name}: device={param.device}, shape={tuple(param.shape)}, requires_grad={param.requires_grad}")
 
     # Check if this is a Megatron draft (needs TP gather + format conversion)
     from verl.models.eagle3.draft_megatron import MegatronEagle3DraftModel
@@ -838,14 +849,6 @@ def export_draft_weights(state, dtype=None):
         for name, buf in draft.named_buffers():
             if name.endswith(("t2d", "d2t")):
                 megatron_state[name] = buf.detach()
-
-        # 🔥 DEBUG: Print all collected Megatron keys
-        print("=" * 80)
-        print(f"🔥 DRAFT-EXPORT-DEBUG: Collected {len(megatron_state)} keys from draft.named_parameters/buffers:")
-        for i, key in enumerate(sorted(megatron_state.keys()), 1):
-            tensor = megatron_state[key]
-            print(f"  [{i:2d}] {key:60s} shape={str(tuple(tensor.shape)):30s}")
-        print("=" * 80)
 
         # Get draft config for unfusing
         # Assume draft uses same head config as policy's first layer
@@ -865,52 +868,22 @@ def export_draft_weights(state, dtype=None):
             tp_group=tp_group
         )
 
-        # DRAFT-WEIGHT-DEBUG: Print export statistics
-        print("=" * 80)
-        print(f"DRAFT-WEIGHT-DEBUG: Exporting Megatron draft to HF format")
-        print(f"  num_heads={num_heads}, num_groups={num_groups}, head_dim={head_dim}")
-        print("-" * 80)
-        print("Megatron state (before export) - showing first 10:")
-        for name in sorted(megatron_state.keys())[:10]:
-            tensor = megatron_state[name]
-            if tensor.dtype in [torch.float32, torch.bfloat16, torch.float16]:
-                print(f"  [MEGATRON-PRE] {name}: shape={tuple(tensor.shape)} "
-                      f"mean={tensor.float().mean():.6f} std={tensor.float().std():.6f}")
-        print("-" * 80)
-        print("HF state (after export) - showing first 10:")
-        for name in sorted(hf_state.keys())[:10]:
-            tensor = hf_state[name]
-            print(f"  [HF-EXPORTED] {name}: shape={tuple(tensor.shape)} "
-                  f"mean={tensor.float().mean():.6f} std={tensor.float().std():.6f}")
-        print("=" * 80)
-
-        # [DISABLED] Old unconditional weight dump - replaced by trainer-level snapshot
-        # import os
-        # from megatron.core import parallel_state as mpu
-        # rank = mpu.get_tensor_model_parallel_rank()
-        # if rank == 0:
-        #     save_dir = "/home/t00972278/draft_weight_debug"
-        #     os.makedirs(save_dir, exist_ok=True)
-        #     import time
-        #     timestamp = int(time.time())
-        #     save_path = f"{save_dir}/exported_step_{timestamp}.pt"
-        #     save_dict = {name: tensor.cpu() for name, tensor in hf_state.items()}
-        #     torch.save(save_dict, save_path)
-        #     print(f"🔥 DEBUG: Saved exported weights to {save_path}")
-        #     print(f"   Total weights: {len(save_dict)}")
-
         # Yield HF-format weights
         for name, tensor in hf_state.items():
-            t = tensor
-            if dtype is not None and tensor.is_floating_point():
-                t = t.to(dtype)
+            # vLLM-Ascend replaces the draft embedding module with the target
+            # embedding during EAGLE initialization. Sending this frozen,
+            # initialization-time copy after an actor update would therefore
+            # overwrite the freshly synchronized target embedding.
+            if _is_shared_draft_weight(name):
+                continue
+            t = _cast_draft_export_tensor(tensor, dtype)
             yield f"draft.{name}", t
     else:
         # HF draft: plain nn.Module, no TP, export directly
         for name, param in draft.named_parameters():
-            t = param.detach()
-            if dtype is not None:
-                t = t.to(dtype)
+            if _is_shared_draft_weight(name):
+                continue
+            t = _cast_draft_export_tensor(param.detach(), dtype)
             yield f"draft.{name}", t
         for name, buf in draft.named_buffers():
             # include t2d/d2t vocab-mapping buffers (skip transient rope caches)
@@ -1010,4 +983,3 @@ def eagle3_backward_step(engine) -> Optional[float]:
                    draft_loss.item(),
                    state.draft_optimizer.param_groups[0]["lr"])
     return float(draft_loss.detach().item())
-

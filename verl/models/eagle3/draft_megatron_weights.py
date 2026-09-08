@@ -178,24 +178,9 @@ def map_hf_to_megatron_draft(hf_state, model_state, num_heads, num_groups, head_
     k = hf_state.get("midlayer.self_attn.k_proj.weight")
     v = hf_state.get("midlayer.self_attn.v_proj.weight")
     if q is not None and k is not None and v is not None:
-        # DRAFT-WEIGHT-DEBUG: Print QKV fusion details
-        print("-" * 80)
-        print(f"DRAFT-WEIGHT-DEBUG: QKV fusion START")
-        print(f"  num_heads={num_heads}, num_groups={num_groups}, head_dim={head_dim}")
-        print(f"  Q shape: {tuple(q.shape)}, mean={q.float().mean():.6f}, std={q.float().std():.6f}")
-        print(f"  K shape: {tuple(k.shape)}, mean={k.float().mean():.6f}, std={k.float().std():.6f}")
-        print(f"  V shape: {tuple(v.shape)}, mean={v.float().mean():.6f}, std={v.float().std():.6f}")
-
         mk = f"{_L0}.self_attention.linear_qkv.weight"
         target = model_state.get(mk)
-        print(f"  Target (Megatron) shape: {tuple(target.shape) if target is not None else 'None'}")
-
         mapped[mk] = _fuse_and_shard_qkv(q, k, v, num_heads, num_groups, head_dim, target)
-
-        print(f"  Fused+Sharded shape: {tuple(mapped[mk].shape)}, "
-              f"mean={mapped[mk].float().mean():.6f}, std={mapped[mk].float().std():.6f}")
-        print(f"DRAFT-WEIGHT-DEBUG: QKV fusion END")
-        print("-" * 80)
     elif any(x is not None for x in (q, k, v)):
         logger.warning("[eagle] incomplete q/k/v in draft ckpt; skipping linear_qkv")
 
@@ -203,23 +188,10 @@ def map_hf_to_megatron_draft(hf_state, model_state, num_heads, num_groups, head_
     gate = hf_state.get("midlayer.mlp.gate_proj.weight")
     up = hf_state.get("midlayer.mlp.up_proj.weight")
     if gate is not None and up is not None:
-        # DRAFT-WEIGHT-DEBUG: Print Gate-Up fusion details
-        print("-" * 80)
-        print(f"DRAFT-WEIGHT-DEBUG: Gate-Up fusion START")
-        print(f"  Gate shape: {tuple(gate.shape)}, mean={gate.float().mean():.6f}, std={gate.float().std():.6f}")
-        print(f"  Up shape: {tuple(up.shape)}, mean={up.float().mean():.6f}, std={up.float().std():.6f}")
-
         mk = f"{_L0}.mlp.linear_fc1.weight"
         target = model_state.get(mk)
-        print(f"  Target (Megatron) shape: {tuple(target.shape) if target is not None else 'None'}")
-
         # Per-rank [gate_local; up_local]; do NOT cat([gate, up]) then chunk (see _shard_gate_up).
         mapped[mk] = _shard_gate_up(gate, up, target)
-
-        print(f"  Sharded shape: {tuple(mapped[mk].shape)}, "
-              f"mean={mapped[mk].float().mean():.6f}, std={mapped[mk].float().std():.6f}")
-        print(f"DRAFT-WEIGHT-DEBUG: Gate-Up fusion END")
-        print("-" * 80)
     elif gate is not None or up is not None:
         logger.warning("[eagle] incomplete gate/up in draft ckpt; skipping linear_fc1")
 
@@ -321,18 +293,10 @@ def map_megatron_to_hf_draft(megatron_state: dict, num_heads: int, num_groups: i
     """
     hf_state = {}
 
-    # 🔥 DEBUG: Track which keys are processed and which branch they take
-    print("=" * 80)
-    print(f"🔥 map_megatron_to_hf_draft: Processing {len(megatron_state)} Megatron keys")
-    print(f"   _L0 = {_L0}")
-    print("=" * 80)
-
     # Process each Megatron key
     for key, tensor in megatron_state.items():
-        print(f"🔥 Processing key: {key}")
         # Top-level buffers (t2d/d2t) - pass through unchanged
         if key in ("t2d", "d2t"):
-            print(f"   → buffer: {key}")
             hf_state[key] = tensor
             continue
 
@@ -342,49 +306,40 @@ def map_megatron_to_hf_draft(megatron_state: dict, num_heads: int, num_groups: i
         # copies -> [tp*out, in] and crash the vLLM receiver. Matches lilac export
         # (draft_utils.py:805) and mirrors our own load side (_shard_for_tp -> _NO_TP_KEYS).
         if key == "eagle_module.fc.weight":
-            print(f"   → fc.weight")
             hf_state["fc.weight"] = tensor
 
         # eagle_module.decoder.final_layernorm.weight -> norm.weight
         elif key == "eagle_module.decoder.final_layernorm.weight":
-            print(f"   → norm.weight")
             hf_state["norm.weight"] = tensor
 
         # eagle_module.eagle_output_layer.weight -> lm_head.weight (column-parallel, needs gather)
         elif key == "eagle_module.eagle_output_layer.weight":
-            print(f"   → lm_head.weight (gathering)")
             gathered = _gather_tp_weight(tensor, dim=0, group=tp_group)
             hf_state["lm_head.weight"] = gathered
 
         # eagle_module.enorm.weight -> midlayer.input_layernorm.weight
         elif key == "eagle_module.enorm.weight":
-            print(f"   → midlayer.input_layernorm.weight")
             hf_state["midlayer.input_layernorm.weight"] = tensor
 
         # Layer-0 decoder layer mappings
         elif key == f"{_L0}.input_layernorm.weight":
-            print(f"   → midlayer.hidden_norm.weight")
             hf_state["midlayer.hidden_norm.weight"] = tensor
 
         elif key == f"{_L0}.pre_mlp_layernorm.weight":
-            print(f"   → midlayer.post_attention_layernorm.weight")
             hf_state["midlayer.post_attention_layernorm.weight"] = tensor
 
         # linear_proj (row-parallel, needs gather on dim=1) -> o_proj
         elif key == f"{_L0}.self_attention.linear_proj.weight":
-            print(f"   → midlayer.self_attn.o_proj.weight (gathering)")
             gathered = _gather_tp_weight(tensor, dim=1, group=tp_group)
             hf_state["midlayer.self_attn.o_proj.weight"] = gathered
 
         # linear_fc2 (row-parallel, needs gather on dim=1) -> down_proj
         elif key == f"{_L0}.mlp.linear_fc2.weight":
-            print(f"   → midlayer.mlp.down_proj.weight (gathering)")
             gathered = _gather_tp_weight(tensor, dim=1, group=tp_group)
             hf_state["midlayer.mlp.down_proj.weight"] = gathered
 
         # linear_qkv (column-parallel, fused) -> q/k/v (needs gather + unfuse)
         elif key == f"{_L0}.self_attention.linear_qkv.weight":
-            print(f"   → unfusing to q/k/v (gathering + unfusing)")
             gathered = _gather_tp_weight(tensor, dim=0, group=tp_group)
             q, k, v = _unfuse_qkv_from_megatron(gathered, num_heads, num_groups, head_dim)
             hf_state["midlayer.self_attn.q_proj.weight"] = q
@@ -393,7 +348,6 @@ def map_megatron_to_hf_draft(megatron_state: dict, num_heads: int, num_groups: i
 
         # linear_fc1 (column-parallel, fused) -> gate/up (needs gather + unfuse)
         elif key == f"{_L0}.mlp.linear_fc1.weight":
-            print(f"   → unfusing to gate/up (gathering + unfusing)")
             gathered = _gather_tp_weight(tensor, dim=0, group=tp_group)
             gate, up = _unfuse_gate_up(gathered, world=_export_tp_world(tp_group))
             hf_state["midlayer.mlp.gate_proj.weight"] = gate
@@ -401,19 +355,10 @@ def map_megatron_to_hf_draft(megatron_state: dict, num_heads: int, num_groups: i
 
         # embed_tokens is frozen from policy, skip
         elif key == "embed_tokens.weight":
-            print(f"   → SKIP (embed_tokens, frozen from policy)")
             pass  # Not exported
 
         else:
-            print(f"   → ⚠️ UNRECOGNIZED KEY!")
             logger.warning(f"[eagle] Unrecognized Megatron draft key during export: {key}")
-
-    print("=" * 80)
-    print(f"🔥 map_megatron_to_hf_draft: Conversion complete")
-    print(f"   Input: {len(megatron_state)} Megatron keys")
-    print(f"   Output: {len(hf_state)} HF keys")
-    print(f"   HF keys: {sorted(hf_state.keys())}")
-    print("=" * 80)
 
     # ⚠️ DO NOT add "model." prefix here!
     # vLLM's Eagle3LlamaForCausalLM.load_weights() automatically adds "model." prefix

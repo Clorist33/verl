@@ -119,12 +119,29 @@ class _FakeGPT:
         self._postprocess = lambda *a, **kw: None
 
 
+class _FakeOptimizer:
+    """CPU-only optimizer stub; avoids torch_npu's global torch.optim patch."""
+
+    def __init__(self, parameters):
+        self.parameters = list(parameters)
+        self.param_groups = [{"params": self.parameters, "lr": 0.0}]
+        self.state = {}
+
+    def zero_grad(self, set_to_none=True):
+        for param in self.parameters:
+            param.grad = None
+
+    def step(self):
+        return None
+
+
 class _FakeState:
     def __init__(self, draft):
         self.enabled = True
         self.draft_module = draft
-        self.draft_optimizer = torch.optim.SGD(draft.parameters(), lr=0.0)
+        self.draft_optimizer = _FakeOptimizer(draft.parameters())
         self.frozen_lm_head = None
+        self.frozen_embedding_source_step = 1
         self.optim_offload = False
         self.draft_lr_scheduler = None  # #1 LR scheduler optional
         self.last_trained_global_step = -1  # #2 weight-sync guard
@@ -261,6 +278,33 @@ def test_stale_snapshot_warns_but_proceeds(patched, caplog):
     with caplog.at_level("WARNING"):
         assert train_draft_from_store(engine, store, global_step=1) is not None
     assert any("only valid against the lm_head" in r.message for r in caplog.records)
+
+
+def test_stale_embedding_snapshot_raises(patched):
+    from verl.models.eagle3.deferred_training import train_draft_from_store
+
+    engine, store, _ = _engine_with([_record()])
+    engine._eagle3.frozen_embedding_source_step = 99
+    with pytest.raises(RuntimeError, match="frozen draft embedding is from step 99"):
+        train_draft_from_store(engine, store, global_step=1)
+
+
+def test_refresh_embedding_records_policy_source_step(patched, monkeypatch):
+    from verl.models.eagle3.deferred_training import refresh_frozen_draft_embedding
+    import verl.models.eagle3.engine_support as es
+
+    engine, _, draft = _engine_with([])
+    seen = {}
+
+    def _fake_inject(draft_arg, gpt_arg):
+        seen["draft"] = draft_arg
+        seen["gpt"] = gpt_arg
+        return True
+
+    monkeypatch.setattr(es, "_inject_and_freeze_draft_embed", _fake_inject)
+    assert refresh_frozen_draft_embedding(engine, global_step=7)
+    assert seen == {"draft": draft, "gpt": engine.module}
+    assert engine._eagle3.frozen_embedding_source_step == 7
 
 
 def test_disabled_state_short_circuits(patched):

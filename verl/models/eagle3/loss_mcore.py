@@ -157,11 +157,6 @@ def compute_draft_loss(
         dict with ``loss`` (scalar, token-mean over all steps), ``num_tokens``,
         and ``per_step_loss`` (list of detached scalars) for logging.
     """
-    import logging
-    logger = logging.getLogger(__name__)
-    logger.warning("^" * 100)
-    logger.warning("DRAFT-TRAIN: compute_draft_loss called, student_logits len=%d", len(student_logits_per_step))
-    logger.warning("^" * 100)
     if len(student_logits_per_step) == 0:
         raise ValueError("compute_draft_loss: empty student_logits_per_step")
 
@@ -227,4 +222,3 @@ def compute_draft_loss(
         "num_tokens": total_tokens.detach(),
         "per_step_loss": per_step_loss,
     }
-

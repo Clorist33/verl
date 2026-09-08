@@ -71,21 +71,29 @@ class _FakeEngine:
 
 
 def test_snapshot_reads_lm_head_while_params_are_on_device(monkeypatch):
-    """核心断言：refresh 被调用的那一刻，参数必须已经在设备上。"""
+    """核心断言：两个 snapshot 被调用时，policy 参数必须已经在设备上。"""
     from verl.workers import engine_workers
 
     engine = _FakeEngine()
     seen = {}
 
-    def _fake_refresh(eng, global_step=None):
+    def _fake_teacher_refresh(eng, global_step=None):
         # 这一步等价于真机上的 output_layer.weight + TP all_gather
-        seen["param_device"] = eng.param_device
-        seen["global_step"] = global_step
+        seen["teacher"] = (eng.param_device, global_step)
         return None
+
+    def _fake_embedding_refresh(eng, global_step=None):
+        # embedding 同样需要读取 policy 的 TP shard 并 all-gather。
+        seen["embedding"] = (eng.param_device, global_step)
+        return True
 
     monkeypatch.setattr(
         "verl.models.eagle3.deferred_training.refresh_frozen_teacher_head",
-        _fake_refresh,
+        _fake_teacher_refresh,
+    )
+    monkeypatch.setattr(
+        "verl.models.eagle3.deferred_training.refresh_frozen_draft_embedding",
+        _fake_embedding_refresh,
     )
 
     worker = object.__new__(engine_workers.ActorRolloutRefWorker)
@@ -107,10 +115,10 @@ def test_snapshot_reads_lm_head_while_params_are_on_device(monkeypatch):
         fn = fn.__wrapped__
     fn(worker, data)
 
-    assert seen["param_device"] == "npu", (
-        "读 lm_head 时参数还在 CPU —— 真机上这会让 TP all_gather 以 HcclAllgather 失败"
-    )
-    assert seen["global_step"] == 3
+    assert seen == {
+        "embedding": ("npu", 3),
+        "teacher": ("npu", 3),
+    }, "读 snapshot 时参数还在 CPU 会让 TP all_gather 失败"
     assert engine.events == ["enter:eval", "exit:eval"]
 
 
@@ -161,23 +169,23 @@ def test_uses_eval_mode_not_train_mode():
     code = "\n".join(
         ln for ln in src.splitlines() if not ln.strip().startswith("#")
     )
-    # 修复后是 engine.eval_mode()，而 engine 通过 self.actor.engine 取得
     assert "with engine.eval_mode()" in code
     assert "train_mode" not in code
 
 
-def test_refresh_is_not_called_bare():
-    """防回归：refresh 不得脱离 mode 上下文直接调用。"""
+@pytest.mark.parametrize(
+    "refresh_name",
+    ["refresh_frozen_draft_embedding", "refresh_frozen_teacher_head"],
+)
+def test_refresh_is_not_called_bare(refresh_name):
+    """防回归：两个 refresh 都不得脱离 mode 上下文直接调用。"""
     from verl.workers import engine_workers
 
     src = inspect.getsource(engine_workers.ActorRolloutRefWorker.snapshot_draft_teacher)
-    body = [ln.strip() for ln in src.splitlines()]
-    for i, line in enumerate(body):
-        if line.startswith("refresh_frozen_teacher_head("):
-            prev = " ".join(body[max(0, i - 3): i])
-            assert "eval_mode" in prev or "train_mode" in prev, (
-                "refresh_frozen_teacher_head 出现在 mode 上下文之外"
-            )
+    mode_start = src.index("with engine.eval_mode()")
+    refresh = src.index(f"{refresh_name}(", mode_start)
+    mode_end = src.index("return None", refresh)
+    assert mode_start < refresh < mode_end
 
 
 if __name__ == "__main__":
