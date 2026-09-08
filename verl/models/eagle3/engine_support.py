@@ -674,6 +674,11 @@ def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3Training
     state.capture = capture
     state.enabled = True
     state.optim_offload = bool(getattr(eagle3_cfg, "draft_optim_offload", False))
+    if state.optim_offload:
+        # Masters are created beside the bf16 model parameters. Park them on CPU
+        # immediately instead of retaining an extra FP32 model until the first
+        # draft optimizer step.
+        _offload_draft_optimizer(state.draft_optimizer)
     logger.info("eagle3: training set up (layers=%s, ttt_length=%d, num_layers=%d, optim_offload=%s)",
                 layer_ids, eagle3_cfg.ttt_length, num_layers, state.optim_offload)
     return state
@@ -713,13 +718,106 @@ def _wrap_draft_ddp(draft_raw):
 
 
 def _build_draft_optimizer(draft_module, eagle3_cfg):
-    """Plain torch AdamW for the draft (independent of the Megatron optimizer)."""
-    params = [p for p in draft_module.parameters() if p.requires_grad]
-    return torch.optim.AdamW(
-        params,
+    """Build AdamW with FP32 master weights for a mixed-precision draft.
+
+    The draft keeps bf16 parameters for forward/backward and rollout export. Adam
+    moments and parameter updates operate on FP32 master copies, matching the
+    policy optimizer's mixed-precision contract. DDP still reduces gradients on
+    the actual draft parameters; :func:`_sync_draft_grads_to_master` copies those
+    reduced gradients to the masters immediately before ``step()``.
+    """
+    model_params = [p for p in draft_module.parameters() if p.requires_grad]
+    if not model_params:
+        raise ValueError("eagle3: draft has no trainable parameters")
+
+    use_master = any(p.dtype != torch.float32 for p in model_params)
+    optim_params = (
+        [torch.nn.Parameter(p.detach().float().clone(), requires_grad=True) for p in model_params]
+        if use_master
+        else model_params
+    )
+    optimizer = torch.optim.AdamW(
+        optim_params,
         lr=eagle3_cfg.draft_optim_lr,
         weight_decay=eagle3_cfg.draft_optim_weight_decay,
+        # Explicit single-tensor mode is supported consistently by torch-npu and
+        # avoids backend-dependent foreach state/update dtype choices.
+        foreach=False,
     )
+    if use_master:
+        optimizer._eagle3_model_params = model_params
+        optimizer._eagle3_master_params = optim_params
+    return optimizer
+
+
+@torch.no_grad()
+def _sync_draft_grads_to_master(optimizer) -> None:
+    """Copy reduced model gradients to FP32 optimizer parameters."""
+    model_params = getattr(optimizer, "_eagle3_model_params", None)
+    master_params = getattr(optimizer, "_eagle3_master_params", None)
+    if model_params is None or master_params is None:
+        return
+    for model_param, master_param in zip(model_params, master_params, strict=True):
+        if model_param.grad is None:
+            master_param.grad = None
+        else:
+            master_param.grad = model_param.grad.detach().to(
+                device=master_param.device, dtype=torch.float32
+            )
+
+
+@torch.no_grad()
+def _sync_draft_master_to_model(optimizer) -> None:
+    """Publish an FP32 optimizer step back to the bf16 forward parameters."""
+    model_params = getattr(optimizer, "_eagle3_model_params", None)
+    master_params = getattr(optimizer, "_eagle3_master_params", None)
+    if model_params is None or master_params is None:
+        return
+    for model_param, master_param in zip(model_params, master_params, strict=True):
+        model_param.copy_(master_param.to(device=model_param.device, dtype=model_param.dtype))
+
+
+@torch.no_grad()
+def sync_draft_model_to_master(optimizer) -> None:
+    """Initialize/restore FP32 masters from the visible draft parameters."""
+    model_params = getattr(optimizer, "_eagle3_model_params", None)
+    master_params = getattr(optimizer, "_eagle3_master_params", None)
+    if model_params is None or master_params is None:
+        return
+    for model_param, master_param in zip(model_params, master_params, strict=True):
+        master_param.copy_(model_param.detach().to(device=master_param.device, dtype=torch.float32))
+
+
+def draft_optimizer_master_state(optimizer):
+    """Return FP32 master weights for checkpointing, or ``None`` in FP32 mode."""
+    master_params = getattr(optimizer, "_eagle3_master_params", None)
+    if master_params is None:
+        return None
+    return [param.detach().cpu() for param in master_params]
+
+
+@torch.no_grad()
+def load_draft_optimizer_master_state(optimizer, saved_master_params) -> bool:
+    """Restore checkpointed FP32 masters; return whether a master state existed."""
+    master_params = getattr(optimizer, "_eagle3_master_params", None)
+    if master_params is None or saved_master_params is None:
+        return False
+    if len(master_params) != len(saved_master_params):
+        raise ValueError(
+            "eagle3: FP32 master parameter count mismatch: "
+            f"checkpoint={len(saved_master_params)} current={len(master_params)}"
+        )
+    for index, (master_param, saved) in enumerate(
+        zip(master_params, saved_master_params, strict=True)
+    ):
+        if master_param.shape != saved.shape:
+            raise ValueError(
+                f"eagle3: FP32 master shape mismatch at index {index}: "
+                f"checkpoint={tuple(saved.shape)} current={tuple(master_param.shape)}"
+            )
+        master_param.copy_(saved.to(device=master_param.device, dtype=torch.float32))
+    _sync_draft_master_to_model(optimizer)
+    return True
 
 
 def _build_draft_lr_scheduler(optimizer, eagle3_cfg):
@@ -893,16 +991,15 @@ def export_draft_weights(state, dtype=None):
 
 @torch.no_grad()
 def _offload_draft_optimizer(optimizer):
-    """Move the draft AdamW state (exp_avg / exp_avg_sq) to CPU to free device HBM.
+    """Move FP32 master weights and AdamW moments to CPU between draft steps.
 
-    The draft optimizer is a plain torch.optim.AdamW; its per-parameter state tensors
-    (first/second moments) live on the accelerator and are ~2x the trainable-param
-    size. On a tight TP=4 card these few hundred MB can be the difference between
-    fitting and OOM, so park them on CPU between steps. Mirrors verl's Megatron
-    optimizer offload (megatron_utils.py:offload_megatron_optimizer).
+    On a tight TP=4 card these tensors can be the difference between fitting and
+    OOM. The bf16 model parameters remain resident for forward and export.
     """
     if optimizer is None:
         return
+    for param in getattr(optimizer, "_eagle3_master_params", ()):
+        param.data = param.data.to("cpu", non_blocking=True)
     for v in optimizer.state.values():
         if "exp_avg" in v and v["exp_avg"] is not None:
             v["exp_avg"] = v["exp_avg"].to("cpu", non_blocking=True)
@@ -912,10 +1009,13 @@ def _offload_draft_optimizer(optimizer):
 
 @torch.no_grad()
 def _load_draft_optimizer(optimizer):
-    """Bring the draft AdamW state back onto the accelerator right before ``step()``."""
+    """Bring FP32 master weights and AdamW moments to the draft device."""
     if optimizer is None:
         return
-    dev = get_device_id()
+    model_params = getattr(optimizer, "_eagle3_model_params", None)
+    dev = model_params[0].device if model_params else get_device_id()
+    for param in getattr(optimizer, "_eagle3_master_params", ()):
+        param.data = param.data.to(dev, non_blocking=True)
     for v in optimizer.state.values():
         if "exp_avg" in v and v["exp_avg"] is not None:
             v["exp_avg"] = v["exp_avg"].to(dev, non_blocking=True)
@@ -942,6 +1042,9 @@ def eagle3_backward_step(engine) -> Optional[float]:
         return None
 
     draft_loss = torch.stack([l for l in losses]).mean()
+    # Optimizer zero_grad only owns the FP32 masters; backward writes gradients
+    # onto the bf16 DDP model parameters, so clear both sets explicitly.
+    state.draft_module.zero_grad(set_to_none=True)
     state.draft_optimizer.zero_grad(set_to_none=True)
 
     # ========== 🔬 EXPERIMENT: Draft training disabled ==========
@@ -956,14 +1059,23 @@ def eagle3_backward_step(engine) -> Optional[float]:
     # ========== ORIGINAL CODE (commented out for experiment) ==========
     draft_loss.backward()
 
-    clip = engine.model_config.eagle3.draft_optim_clip_grad
-    if clip and clip > 0:
-        torch.nn.utils.clip_grad_norm_(state.draft_module.parameters(), max_norm=clip)
-
-    # optim state must be on-device for step(); park it back on CPU afterwards.
+    # Master weights/state must be on-device before copying and clipping FP32 grads.
     if getattr(state, "optim_offload", False):
         _load_draft_optimizer(state.draft_optimizer)
+    _sync_draft_grads_to_master(state.draft_optimizer)
+
+    clip = engine.model_config.eagle3.draft_optim_clip_grad
+    if clip and clip > 0:
+        torch.nn.utils.clip_grad_norm_(
+            [p for group in state.draft_optimizer.param_groups for p in group["params"]],
+            max_norm=clip,
+        )
+
     state.draft_optimizer.step()
+    _sync_draft_master_to_model(state.draft_optimizer)
+    # FP32 gradient copies are transient and otherwise keep device memory alive
+    # while the optimizer masters are offloaded between triggers.
+    state.draft_optimizer.zero_grad(set_to_none=True)
     if getattr(state, "optim_offload", False):
         _offload_draft_optimizer(state.draft_optimizer)
 
