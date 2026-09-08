@@ -23,7 +23,7 @@ unset https_proxy
 
 # ===== 环境变量（对齐训练脚本）=====
 export VLLM_USE_V1=1
-export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}
+export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}
 export HCCL_CONNECT_TIMEOUT=1500
 export HCCL_OP_EXPANSION_MODE="AIV"
 export HCCL_BUFFSIZE=1024
@@ -40,36 +40,26 @@ export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 POLICY_PATH=${POLICY_PATH:-/home/weight/Qwen3-8B}   # /home/weight/Qwen3-30B-A3B
 DRAFT_PATH=${DRAFT_PATH:-/home/weight/qwen3_8b_eagle3}  # /home/weight/Qwen3-30B-A3B-eagle-model
 NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-3}
-EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-True}
-PORT=${PORT:-9090}
 
-VLLM_ARGS=(
-    --model "${POLICY_PATH}"
-    --served-model-name qwen3
-    --trust-remote-code
-    --max-num-seqs 16
-    --max-model-len 32768
-    --max-num-batched-tokens 8192
-    --tensor-parallel-size 4
-    --data-parallel-size 1
-    --port "${PORT}"
-    --distributed_executor_backend "mp"
-    --enable-chunked-prefill
-    --async-scheduling True
-    --gpu-memory-utilization 0.7
-)
-
-if [[ "${EAGLE3_ENABLE_ROLLOUT}" == "True" || "${EAGLE3_ENABLE_ROLLOUT}" == "true" ]]; then
-    VLLM_ARGS+=(
-        --speculative-config
-        "{\"method\": \"eagle3\", \"model\": \"${DRAFT_PATH}\", \"num_speculative_tokens\": ${NUM_SPEC_TOKENS}}"
-    )
-fi
-
-echo "EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT}"
-echo "POLICY_PATH=${POLICY_PATH} DRAFT_PATH=${DRAFT_PATH} PORT=${PORT}"
-python -m vllm.entrypoints.openai.api_server "${VLLM_ARGS[@]}"
+python -m vllm.entrypoints.openai.api_server \
+    --model ${POLICY_PATH} \
+    --served-model-name qwen3-8B \
+    --trust-remote-code \
+    --max-num-seqs 256 \
+    --max-model-len 9216 \
+    --max-num-batched-tokens 8192 \
+    --tensor-parallel-size 4 \
+    --data-parallel-size 4 \
+    --port 9090 \
+    --enable-chunked-prefill \
+    --async-scheduling True \
+    --profiler-config '{"profiler": "torch", "torch_profiler_dir": "/home/t00972278/profiling", "torch_profiler_with_stack": false}' \
+    --gpu-memory-utilization 0.7 \
+    --speculative-config "{\"method\": \"eagle3\",\"model\": \"${DRAFT_PATH}\", \"num_speculative_tokens\": ${NUM_SPEC_TOKENS}}"
 
 
 
 # --enable-expert-parallel \
+# --distributed_executor_backend "mp" \
+
+
