@@ -995,24 +995,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     def snapshot_draft_teacher(self, data: TensorDict) -> None:
-        """Snapshot the policy lm_head **before** update_actor runs.
+        """Snapshot policy-owned draft inputs **before** update_actor runs.
 
         Ordering here is load-bearing and the failure is silent.
 
         The hidden states this step stashed were produced during compute_log_prob,
         i.e. by the weights as they stood *before* any of this step's mini-batch
-        updates. The teacher is rebuilt as ``lm_head @ stashed_hidden``, so the
-        head has to come from that same set of weights. Snapshotting after
-        update_actor pairs a post-update head with a pre-update body -- a
-        combination that never existed as a model, so the distribution the draft
-        is distilled toward is not any policy's.
+        updates. Both the frozen draft embedding and the teacher ``lm_head`` must
+        come from that same set of weights. Snapshotting after update_actor mixes
+        post-update weights with pre-update hidden states -- a combination that
+        never existed as a model.
 
         Nothing raises if this is skipped or ordered wrongly. The draft trains
         against a slightly wrong target and the only symptom is an acceptance
         rate that does not climb. verl-SpeCo pins the same ordering at
         speco_ray_trainer.py:1891 (sync) vs :1895 (update).
         """
-        from verl.models.eagle3.deferred_training import refresh_frozen_teacher_head
+        from verl.models.eagle3.deferred_training import (
+            refresh_frozen_draft_embedding,
+            refresh_frozen_teacher_head,
+        )
 
         engine = getattr(self.actor, "engine", None)
         state = getattr(engine, "_eagle3", None)
@@ -1021,8 +1023,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         global_step = _eagle3_scalar_global_step(data)
         # 必须在 engine 的 mode 上下文内跑。param_offload=True 时，policy 参数只在
         # train_mode/eval_mode 内被搬到设备上（BaseEngineCtx._context_switch），
-        # 上下文之外 output_layer.weight 是 CPU 张量；而 refresh_frozen_teacher_head
-        # 要对它做 TP all_gather，拿 CPU 张量进 HCCL 会直接失败——真机表现为
+        # 上下文之外 policy 权重是 CPU 张量；两个 refresh 都要做 TP all_gather，
+        # 拿 CPU 张量进 HCCL 会直接失败——真机表现为
         # frozen_teacher.py 的 HcclAllgather RuntimeError（异步算子，报错点还会被延后
         # 到下一行的索引，很难从栈上看出真因）。TP=1 时不做 all_gather，所以只有
         # TP>1 才暴露，单元测试也照不到。
@@ -1032,6 +1034,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # Adam state 是权重的两倍，白搬一趟。也不会像 train_mode 那样在退出时
         # zero_grad。
         with engine.eval_mode():
+            if not refresh_frozen_draft_embedding(engine, global_step=global_step):
+                raise RuntimeError(
+                    f"EAGLE3 step {global_step}: failed to refresh the draft embedding "
+                    "from the pre-update policy snapshot"
+                )
             refresh_frozen_teacher_head(engine, global_step=global_step)
         return None
 
@@ -1158,7 +1165,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if effective_mode == "delta_sharded":
                 per_tensor_param, _ = self.actor.engine.get_per_tensor_param_shard()
             else:
-                per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
+                per_tensor_param, _ = self.actor.engine.get_per_tensor_param(global_steps=global_steps)
             metrics = await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
             return metrics or {}
 
@@ -1172,7 +1179,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
         # 2. determine if we need a base weight sync (adapter path only)
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon, base_sync_done=True, global_steps=global_steps
         )
 
         do_lora_base_sync = False
@@ -1183,7 +1190,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # 3. sync weights: For SGLang, we need base first (when needed), then adapter/merged
         if do_lora_base_sync:
             per_tensor_param_base, peft_config = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon, base_sync_done=False
+                layered_summon=self.layered_summon, base_sync_done=False, global_steps=global_steps
             )
             await self.rollout.update_weights(
                 per_tensor_param_base, peft_config=peft_config, base_sync_done=False, global_steps=global_steps

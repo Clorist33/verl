@@ -104,6 +104,28 @@ def test_validation_period_matches_scheduler():
     _validate_eagle3_serial_training_config(_make_config(actor_training_steps=4 * k, k=k))
 
 
+def test_rollout_only_bypasses_serial_training_path():
+    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+
+    class ConcreteTrainer(PPOTrainer):
+        def on_sample_end(self):
+            pass
+
+        def on_step_end(self):
+            pass
+
+    trainer = object.__new__(ConcreteTrainer)
+    trainer.config = OmegaConf.create(
+        {
+            "trainer": {"rollout_only": True},
+            "algorithm": {"eagle3": {"enable_serial_training": True}},
+            "actor_rollout_ref": {"model": {"eagle3": {"enable_train": True}}},
+        }
+    )
+
+    assert trainer._is_serial_training_enabled() is False
+
+
 # ------------------------------------------------- P0-2: DP readiness sync
 
 

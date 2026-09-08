@@ -980,14 +980,20 @@ class MegatronEngine(BaseEngine):
         # (last_trained_global_step matches the current step). Exporting on steps
         # where draft was skipped wastes bandwidth and lacks "trained or not"
         # semantics -- mirrors SpeCo's maybe_publish guard (speco_worker.py:933).
-        # The current global_step is available as _eagle3_last_global_step set by
-        # update_draft_deferred before eagle3_backward_step runs.
+        # The current global_step comes from the weight-sync request. Do not read
+        # _eagle3_last_global_step here: it is updated only on draft-training steps
+        # and is therefore stale on every skipped step.
         if getattr(self, "_eagle3", None) is not None and self._eagle3.enabled:
             eagle3_cfg = getattr(self.model_config, "eagle3", None)
             if eagle3_cfg is not None and eagle3_cfg.enable_rollout:
-                current_step = getattr(self, "_eagle3_last_global_step", None)
+                current_step = kwargs.get("global_steps")
                 trained_step = getattr(self._eagle3, "last_trained_global_step", -1)
-                should_export = (current_step is None) or (trained_step == current_step)
+                draft_sync_initialized = getattr(self, "_eagle3_draft_sync_initialized", False)
+                should_export = (
+                    not draft_sync_initialized
+                    or current_step is None
+                    or trained_step == current_step
+                )
                 if not should_export:
                     logger.warning(
                         "EAGLE3: skipping draft weight export at step %s "
@@ -999,30 +1005,34 @@ class MegatronEngine(BaseEngine):
 
                     from verl.models.eagle3.engine_support import export_draft_weights, unwrap_draft
 
-                logger.warning("-" * 50)
-                logger.warning("DRAFT-TRAIN: exporting draft weights to vLLM, eagle3.enabled=%s, enable_rollout=%s",
-                               self._eagle3.enabled, eagle3_cfg.enable_rollout)
-                logger.warning("-" * 50)
+                    logger.warning("-" * 50)
+                    logger.warning(
+                        "DRAFT-TRAIN: exporting draft weights to vLLM, "
+                        "eagle3.enabled=%s, enable_rollout=%s",
+                        self._eagle3.enabled,
+                        eagle3_cfg.enable_rollout,
+                    )
+                    logger.warning("-" * 50)
 
-                # 🔥 FIX: When adapter_only=True (base_sync_done=True), load_frozen_params=False
-                # causes frozen draft parameters to stay on CPU. Force load them before export.
-                if adapter_only:
-                    logger.warning("🔥 adapter_only=True: force loading draft params to GPU before export")
-                    draft = unwrap_draft(self._eagle3.draft_module)
-                    device_id = get_device_id()
-                    for name, param in draft.named_parameters():
-                        if param.device.type == "cpu":
-                            logger.warning(f"   Loading draft param to GPU: {name}, shape={tuple(param.shape)}")
-                            param.data = param.data.to(device_id, non_blocking=True)
-                    # Also load buffers (t2d, d2t)
-                    for name, buf in draft.named_buffers():
-                        if buf.device.type == "cpu":
-                            logger.warning(f"   Loading draft buffer to GPU: {name}, shape={tuple(buf.shape)}")
-                            buf.data = buf.data.to(device_id, non_blocking=True)
+                    # When adapter_only=True, frozen draft parameters may still be
+                    # offloaded because the policy loader skips frozen parameters.
+                    if adapter_only:
+                        logger.warning("adapter_only=True: loading draft params before export")
+                        draft = unwrap_draft(self._eagle3.draft_module)
+                        device_id = get_device_id()
+                        for name, param in draft.named_parameters():
+                            if param.device.type == "cpu":
+                                logger.warning("Loading draft param: %s, shape=%s", name, tuple(param.shape))
+                                param.data = param.data.to(device_id, non_blocking=True)
+                        for name, buf in draft.named_buffers():
+                            if buf.device.type == "cpu":
+                                logger.warning("Loading draft buffer: %s, shape=%s", name, tuple(buf.shape))
+                                buf.data = buf.data.to(device_id, non_blocking=True)
 
-                per_tensor_param = chain(
-                    per_tensor_param, export_draft_weights(self._eagle3, dtype=self.param_dtype)
-                )
+                    per_tensor_param = chain(
+                        per_tensor_param, export_draft_weights(self._eagle3, dtype=self.param_dtype)
+                    )
+                    self._eagle3_draft_sync_initialized = True
 
         return per_tensor_param, peft_config
 

@@ -617,6 +617,9 @@ class PPOTrainer(ABC):
 
     def _is_serial_training_enabled(self) -> bool:
         """判断是否启用串行训练"""
+        if self.config.trainer.get("rollout_only", False):
+            return False
+
         eagle3_config = self.config.algorithm.get('eagle3', {})
         return bool(eagle3_config.get('enable_serial_training', False))
 
@@ -848,13 +851,12 @@ class PPOTrainer(ABC):
                 with marked_timer("update_critic", timing_raw, color="pink"):
                     batch = self._update_critic(batch, metrics=metrics)
 
-            # 11a. draft teacher 快照：必须在 update_actor **之前**。
+            # 11a. draft policy-owned 权重快照：必须在 update_actor **之前**。
             #      本步采到的 hidden 是 compute_log_prob 那次前向产的，用的是本步
-            #      任何一次 mini-batch 更新**之前**的权重。teacher logits 的算法是
-            #      lm_head @ 已存 hidden，所以 lm_head 必须来自同一批权重。
-            #      放到 update_actor 之后会把「更新后的头」配到「更新前的身体」上，
-            #      这个组合不对应任何真实存在过的模型 —— 而且不报错，只表现为
-            #      接受率不涨。SpeCo 同样把 sync 放在更新之前
+            #      任何一次 mini-batch 更新**之前**的权重。teacher lm_head 和 draft
+            #      token embedding 都必须来自这批权重。放到 update_actor 之后会把
+            #      「更新后的权重」配到「更新前的 hidden」上，这个组合不对应任何
+            #      真实存在过的模型。SpeCo 同样把 sync 放在更新之前
             #      （speco_ray_trainer.py:1891 vs :1895）。
             if train_draft:
                 with marked_timer("draft_teacher_snapshot", timing_raw, color="purple"):
@@ -1352,7 +1354,7 @@ class PPOTrainer(ABC):
             if self.reward_loop_manager.reward_loop_worker_handles is None:
                 self.checkpoint_manager.sleep_replicas()
                 batch = self._compute_reward_colocate(batch)
-                self.checkpoint_manager.update_weights()
+                self.checkpoint_manager.update_weights(self.global_steps)
 
             # 4. collect necessary data for logging
             # For multi-output agent loops, only use the final output per session for metrics.

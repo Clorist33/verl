@@ -40,22 +40,35 @@ export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
 POLICY_PATH=${POLICY_PATH:-/home/weight/Qwen3-8B}   # /home/weight/Qwen3-30B-A3B
 DRAFT_PATH=${DRAFT_PATH:-/home/weight/qwen3_8b_eagle3}  # /home/weight/Qwen3-30B-A3B-eagle-model
 NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-3}
+EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-True}
+PORT=${PORT:-9090}
 
-python -m vllm.entrypoints.openai.api_server \
-    --model ${POLICY_PATH} \
-    --served-model-name qwen3 \
-    --trust-remote-code \
-    --max-num-seqs 16 \
-    --max-model-len 32768 \
-    --max-num-batched-tokens 8192 \
-    --tensor-parallel-size 4 \
-    --data-parallel-size 1 \
-    --port 9090 \
-    --distributed_executor_backend "mp" \
-    --enable-chunked-prefill \
-    --async-scheduling True \
-    --gpu-memory-utilization 0.7 \
-    --speculative-config "{\"method\": \"eagle3\",\"model\": \"${DRAFT_PATH}\", \"num_speculative_tokens\": ${NUM_SPEC_TOKENS}}"
+VLLM_ARGS=(
+    --model "${POLICY_PATH}"
+    --served-model-name qwen3
+    --trust-remote-code
+    --max-num-seqs 16
+    --max-model-len 32768
+    --max-num-batched-tokens 8192
+    --tensor-parallel-size 4
+    --data-parallel-size 1
+    --port "${PORT}"
+    --distributed_executor_backend "mp"
+    --enable-chunked-prefill
+    --async-scheduling True
+    --gpu-memory-utilization 0.7
+)
+
+if [[ "${EAGLE3_ENABLE_ROLLOUT}" == "True" || "${EAGLE3_ENABLE_ROLLOUT}" == "true" ]]; then
+    VLLM_ARGS+=(
+        --speculative-config
+        "{\"method\": \"eagle3\", \"model\": \"${DRAFT_PATH}\", \"num_speculative_tokens\": ${NUM_SPEC_TOKENS}}"
+    )
+fi
+
+echo "EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT}"
+echo "POLICY_PATH=${POLICY_PATH} DRAFT_PATH=${DRAFT_PATH} PORT=${PORT}"
+python -m vllm.entrypoints.openai.api_server "${VLLM_ARGS[@]}"
 
 
 

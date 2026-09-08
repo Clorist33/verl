@@ -194,6 +194,38 @@ def refresh_frozen_teacher_head(engine, global_step: Optional[int] = None):
     return state.frozen_lm_head
 
 
+def refresh_frozen_draft_embedding(engine, global_step: Optional[int] = None) -> bool:
+    """Refresh the frozen draft embedding from the current policy snapshot.
+
+    Deferred features are captured before ``update_actor``. The token embedding
+    used to train on those features must come from that same policy version, just
+    like the frozen teacher head. The embedding remains excluded from the draft
+    optimizer; "frozen" here means no gradient updates, not never refreshed.
+    """
+    from verl.models.eagle3.engine_support import (
+        _inject_and_freeze_draft_embed,
+        _unwrap_gpt,
+    )
+
+    state = getattr(engine, "_eagle3", None)
+    if state is None or not state.enabled:
+        return False
+
+    gpt = _unwrap_gpt(engine.module)
+    draft = getattr(state, "draft_raw", None)
+    if draft is None:
+        draft_holder = getattr(gpt, "_eagle3_draft", None)
+        draft = draft_holder[0] if draft_holder else None
+    if draft is None:
+        logger.warning("[DRAFT-EMBED] no draft module available; skipping snapshot")
+        return False
+
+    refreshed = _inject_and_freeze_draft_embed(draft, gpt)
+    if refreshed:
+        state.frozen_embedding_source_step = global_step
+    return refreshed
+
+
 def train_draft_from_store(
     engine,
     store,
@@ -284,8 +316,8 @@ def train_draft_from_store(
     if head is None:
         raise RuntimeError(
             f"[DRAFT-TRAIN-V3] step {global_step}: {len(records)} stashed window(s) but no "
-            "frozen lm_head snapshot. Call refresh_frozen_teacher_head(engine, step) after "
-            "update_actor and before this. Training without it is impossible, and rebuilding "
+            "frozen lm_head snapshot. Call refresh_frozen_teacher_head(engine, step) before "
+            "update_actor. Training without it is impossible, and rebuilding "
             "the teacher through the policy would reintroduce the extra forward this path exists "
             "to avoid."
         )
@@ -310,6 +342,14 @@ def train_draft_from_store(
     if draft is None:
         logger.warning("[DRAFT-TRAIN-V3] no draft module on the engine; skipping")
         return None
+
+    embedding_step = getattr(state, "frozen_embedding_source_step", None)
+    if global_step is not None and embedding_step != global_step:
+        raise RuntimeError(
+            f"[DRAFT-TRAIN-V3] step {global_step}: frozen draft embedding is from "
+            f"step {embedding_step}, not the policy snapshot that produced these features. "
+            "Refresh it together with the teacher head before update_actor."
+        )
 
     device = next(draft.parameters()).device
     dtype = next(draft.parameters()).dtype
