@@ -276,7 +276,17 @@ class Worker(WorkerHelper):
             # RAY_EXPERIMENTAL_NOSET_*_VISIBLE_DEVICES is set,
             # so we need to set local rank when the flag is set.
             device_name = get_resource_name()
-            local_rank = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
+            accelerator_id = ray.get_runtime_context().get_accelerator_ids()[device_name][0]
+            # Ray hands out the *physical* ids from the visible-devices list
+            # (e.g. "12" from ASCEND_RT_VISIBLE_DEVICES=12,13,14,15), but after
+            # visibility masking the device runtime only accepts *logical*
+            # indices (0..N-1). Translate physical -> logical so non-identity
+            # card subsets work; identity mappings (0..N-1) are unaffected.
+            visible = os.environ.get(get_visible_devices_keyword())
+            if visible and accelerator_id in visible.split(","):
+                local_rank = str(visible.split(",").index(accelerator_id))
+            else:
+                local_rank = accelerator_id
             os.environ["LOCAL_RANK"] = local_rank
             get_torch_device().set_device(int(local_rank))
 

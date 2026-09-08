@@ -44,6 +44,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS=1
 export DISABLE_L2_CACHE=1
 export HCCL_OP_EXPANSION_MODE=${HCCL_OP_EXPANSION_MODE:-AIV}
 export VLLM_USE_V1=1
+export VLLM_LOGGING_LEVEL=INFO
 
 # ============================================
 # Ray 集群预检查和启动
@@ -85,7 +86,7 @@ TTT_LENGTH=${TTT_LENGTH:-1}
 #   不整除只是最后一个不完整周期少训一次 draft，校验只警告不拦截（P0-1）。
 ENABLE_SERIAL_TRAINING=${ENABLE_SERIAL_TRAINING:-True}
 ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}       # 首轮验证默认 30 步（k=5 -> 6 次 draft 训练）
-ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-5}
+ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
 
 # ===== V3 采集计划参数（当前为代码默认值，记录在此备查）=====
 # 位置：verl/models/eagle3/collect_plan.py（对齐 verl-SpeCo speco_base.yaml:58-66）
@@ -162,6 +163,17 @@ DRAFT_LR_MIN_RATIO=${DRAFT_LR_MIN_RATIO:-0.0}
 # ===== 数据 / batch / 调度 =====
 TRAIN_FILE=${TRAIN_FILE:-/home/t00972278/dataset/dapo-math-17k/dapo-math-17k.parquet}
 VAL_FILE=${VAL_FILE:-/home/t00972278/dataset/dapo-math-17k/test.parquet}
+
+# DATA_SHUFFLE / DATA_SEED : 训练集采样顺序（verl/trainer/ppo/utils.py:158-165）。
+#   shuffle=True  -> RandomSampler(generator=torch.Generator())，seed 非 None 时 manual_seed
+#   shuffle=False -> SequentialSampler，严格按 parquet 行序，seed 被忽略
+#
+# 注意 seed=null（改这里之前的默认）并不等于「每次随机」：torch.Generator() 不
+# manual_seed 时初始 seed 是固定的 67280421310721，跨进程一致，所以之前每轮拿到的
+# 是同一个打乱顺序。指定 DATA_SEED 的作用不是「让它变可复现」（本来就可复现），
+# 而是换到另一个同样可复现的顺序。想再换一个顺序就改 DATA_SEED 的值。
+DATA_SHUFFLE=${DATA_SHUFFLE:-True}
+DATA_SEED=${DATA_SEED:-1234}
 max_prompt_length=${MAX_PROMPT_LENGTH:-512}
 max_response_length=${MAX_RESPONSE_LENGTH:-8192}
 
@@ -185,7 +197,7 @@ train_cp=1                      # EAGLE3 门禁：CP 必须为 1
 train_sp=${TRAIN_SP:-True}
 train_ep=1
 train_etp=1
-gen_tp=${GEN_TP:-4}
+gen_tp=${GEN_TP:-1}
 
 project_name=${PROJECT_NAME:-verl_eagle3}
 experiment_name=${EXPERIMENT_NAME:-qwen3_8b_eagle3_serial_v3}
@@ -193,7 +205,7 @@ CKPTS_DIR=${CKPTS_DIR:-"/home/t00972278/verl/ckpts/${project_name}/${experiment_
 
 # ===== profiling：首轮验证默认关（看曲线不看 trace）；要开设 PROFILE_STEPS="[2,3]" =====
 PROFILE_STEPS=${PROFILE_STEPS:-[2]}
-PROFILE_ROLLOUT=${PROFILE_ROLLOUT:-True}
+PROFILE_ROLLOUT=${PROFILE_ROLLOUT:-False}
 PROFILE_ACTOR=${PROFILE_ACTOR:-False}
 PROFILE_SAVE_PATH=${PROFILE_SAVE_PATH:-/home/t00972278/desk/eagle3_train/eagle3_result/profile_eagle3/with-stack/gen-tp1-only}
 
@@ -226,6 +238,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
     echo "actor_lr    : ${actor_lr}"
     echo "steps       : total=${total_training_steps} save_freq=${save_freq} epochs=${total_epochs}"
     echo "data        : ${TRAIN_FILE}"
+    echo "sampler     : shuffle=${DATA_SHUFFLE} seed=${DATA_SEED}"
     echo "metrics     : ${VERL_FILE_LOGGER_ROOT}/${project_name}/${experiment_name}.jsonl"
     echo "tensorboard : ${TENSORBOARD_DIR}"
 } | tee "${RUN_CONFIG_FILE}"
@@ -242,6 +255,8 @@ DATA=(
     data.filter_overlong_prompts=False
     data.truncation='left'
     data.trust_remote_code=True
+    data.shuffle=${DATA_SHUFFLE}
+    data.seed=${DATA_SEED}
 )
 
 MODEL=(
@@ -331,6 +346,7 @@ ACTOR=(
     actor_rollout_ref.actor.profiler.tool_config.npu.contents="['npu','cpu']"
     actor_rollout_ref.actor.profiler.tool_config.npu.level=level1
     actor_rollout_ref.actor.profiler.tool_config.npu.analysis=True
+    # actor_rollout_ref.actor.megatron_config.full_determinism=true
 )
 
 REF=(
@@ -347,6 +363,7 @@ REF=(
     actor_rollout_ref.ref.megatron.param_offload=True
     actor_rollout_ref.ref.megatron.use_mbridge=True
     actor_rollout_ref.ref.megatron.vanilla_mbridge=True
+    # actor_rollout_ref.ref.megatron_config.full_determinism=true
 )
 
 ROLLOUT=(
@@ -373,7 +390,12 @@ ROLLOUT=(
     # 异步调度：vLLM SchedulerConfig 的字段，默认 None（即不启用）。开启后调度与
     #   模型前向重叠，可掩盖部分 host 侧调度开销。verl 全仓未涉及此参数，故走透传。
     #   默认这里给 True —— 若怀疑它引入不稳定，export ASYNC_SCHEDULING=False 关掉。
-    +actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=${ASYNC_SCHEDULING:-True}
+    # +actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=${ASYNC_SCHEDULING:-True}
+    # actor_rollout_ref.rollout.full_determinism=true
+    # actor_rollout_ref.rollout.seed=42
+
+    actor_rollout_ref.rollout.max_num_batched_tokens=8192
+    actor_rollout_ref.rollout.max_num_seqs=16
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${ppo_max_token_len}

@@ -695,28 +695,27 @@ class vLLMColocateWorkerExtension:
 
                             drafter.load_weights(adapted_weights)
 
-                            # 🔥 DEBUG: Save loaded draft weights for comparison
-                            import time
-                            import os
-                            if self.local_rank == 0:  # Only save on local rank 0
-                                save_dir = "/home/t00972278/draft_weight_debug"
-                                os.makedirs(save_dir, exist_ok=True)
-                                timestamp = int(time.time())
-                                save_path = f"{save_dir}/loaded_step_{timestamp}.pt"
-                                # Collect ALL weights from drafter (no filtering)
-                                loaded_dict = {}
-                                print("=" * 80)
-                                print(f"🔥 DEBUG: Collecting drafter weights from {type(drafter).__name__}")
-                                for name, param in drafter.named_parameters():
-                                    loaded_dict[name] = param.detach().cpu()
-                                    print(f"  [param] {name:60s} shape={tuple(param.shape)}")
-                                for name, buf in drafter.named_buffers():
-                                    loaded_dict[name] = buf.detach().cpu()
-                                    print(f"  [buffer] {name:60s} shape={tuple(buf.shape)}")
-                                print(f"🔥 DEBUG: Total collected: {len(loaded_dict)} weights")
-                                print("=" * 80)
-                                torch.save(loaded_dict, save_path)
-                                logger.info(f"🔥 DEBUG: Saved loaded draft weights to {save_path}, total: {len(loaded_dict)}")
+                            # [DISABLED] Old unconditional weight dump - replaced by trainer-level snapshot
+                            # import time
+                            # import os
+                            # if self.local_rank == 0:
+                            #     save_dir = "/home/t00972278/draft_weight_debug"
+                            #     os.makedirs(save_dir, exist_ok=True)
+                            #     timestamp = int(time.time())
+                            #     save_path = f"{save_dir}/loaded_step_{timestamp}.pt"
+                            #     loaded_dict = {}
+                            #     print("=" * 80)
+                            #     print(f"🔥 DEBUG: Collecting drafter weights from {type(drafter).__name__}")
+                            #     for name, param in drafter.named_parameters():
+                            #         loaded_dict[name] = param.detach().cpu()
+                            #         print(f"  [param] {name:60s} shape={tuple(param.shape)}")
+                            #     for name, buf in drafter.named_buffers():
+                            #         loaded_dict[name] = buf.detach().cpu()
+                            #         print(f"  [buffer] {name:60s} shape={tuple(buf.shape)}")
+                            #     print(f"🔥 DEBUG: Total collected: {len(loaded_dict)} weights")
+                            #     print("=" * 80)
+                            #     torch.save(loaded_dict, save_path)
+                            #     logger.info(f"🔥 DEBUG: Saved loaded draft weights to {save_path}, total: {len(loaded_dict)}")
 
                         logger.info(
                             f"EAGLE3 weights routed: base_params={len(base_weights)}, draft_params={len(draft_weights)}"

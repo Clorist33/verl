@@ -884,27 +884,25 @@ def export_draft_weights(state, dtype=None):
                   f"mean={tensor.float().mean():.6f} std={tensor.float().std():.6f}")
         print("=" * 80)
 
-        # 🔥 DEBUG: Save exported weights for comparison
-        import os
-        from megatron.core import parallel_state as mpu
-        rank = mpu.get_tensor_model_parallel_rank()
-        if rank == 0:  # Only save on TP rank 0
-            save_dir = "/home/t00972278/draft_weight_debug"
-            os.makedirs(save_dir, exist_ok=True)
-            # Get global step from environment or use timestamp
-            import time
-            timestamp = int(time.time())
-            save_path = f"{save_dir}/exported_step_{timestamp}.pt"
-            # Save all weights
-            save_dict = {name: tensor.cpu() for name, tensor in hf_state.items()}
-            torch.save(save_dict, save_path)
-            print(f"🔥 DEBUG: Saved exported weights to {save_path}")
-            print(f"   Total weights: {len(save_dict)}")
+        # [DISABLED] Old unconditional weight dump - replaced by trainer-level snapshot
+        # import os
+        # from megatron.core import parallel_state as mpu
+        # rank = mpu.get_tensor_model_parallel_rank()
+        # if rank == 0:
+        #     save_dir = "/home/t00972278/draft_weight_debug"
+        #     os.makedirs(save_dir, exist_ok=True)
+        #     import time
+        #     timestamp = int(time.time())
+        #     save_path = f"{save_dir}/exported_step_{timestamp}.pt"
+        #     save_dict = {name: tensor.cpu() for name, tensor in hf_state.items()}
+        #     torch.save(save_dict, save_path)
+        #     print(f"🔥 DEBUG: Saved exported weights to {save_path}")
+        #     print(f"   Total weights: {len(save_dict)}")
 
         # Yield HF-format weights
         for name, tensor in hf_state.items():
             t = tensor
-            if dtype is not None:
+            if dtype is not None and tensor.is_floating_point():
                 t = t.to(dtype)
             yield f"draft.{name}", t
     else:

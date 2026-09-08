@@ -18,6 +18,9 @@ export VLLM_USE_V1=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:False
 export VLLM_ASCEND_ENABLE_NZ=0
 export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1
+export VLLM_LOGGING_LEVEL=INFO
+
+
 
 # ===== Ray 集群启动 =====
 echo "=========================================="
@@ -60,7 +63,7 @@ train_tp=${TRAIN_TP:-4}
 train_pp=1
 train_ep=1
 train_etp=1
-gen_tp=${GEN_TP:-4}
+gen_tp=${GEN_TP:-1}
 
 # ===== 数据配置（rollout-only 模式只需要少量数据） =====
 TRAIN_FILE=${TRAIN_FILE:-/home/t00972278/dataset/dapo-math-17k/dapo-math-17k.parquet}
@@ -202,8 +205,8 @@ ROLLOUT=(
     actor_rollout_ref.rollout.enforce_eager=False
     actor_rollout_ref.rollout.enable_chunked_prefill=True
     actor_rollout_ref.rollout.max_num_batched_tokens=8192
-    actor_rollout_ref.rollout.max_model_len=32768
-    actor_rollout_ref.rollout.max_num_seqs=16
+    #actor_rollout_ref.rollout.max_model_len=32768
+    #actor_rollout_ref.rollout.max_num_seqs=16
     actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=1
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=False
     actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=$((max_prompt_length + max_response_length))

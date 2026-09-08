@@ -1034,6 +1034,63 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         return tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
+    def dump_draft_weights(self, data: TensorDict) -> None:
+        """把当前 draft 权重落盘，用于对比训练前后是否真的更新。
+
+        必须跑在 worker 侧：``engine._eagle3`` 只存在于 worker 进程里，driver 端的
+        ``RayWorkerGroup`` 只是句柄，取不到 engine（这正是第一版实现报
+        ``'RayWorkerGroup' object has no attribute 'actor'`` 的原因）。
+
+        落盘的是 ``export_draft_weights`` 的产物，即真正会被推给 vLLM 的那 15 个
+        HF 格式张量（已做 TP all-gather + unfuse），不是 Megatron 的分片原样。
+        这样对比出来的差异才和推理侧实际收到的权重一致。
+        """
+        import os
+
+        engine = self.actor.engine
+        state = getattr(engine, "_eagle3", None)
+        if state is None or not state.enabled or state.draft_module is None:
+            return None
+
+        # 只在 TP rank 0 落盘：export_draft_weights 内部已做 all-gather，
+        # 每个 rank 拿到的是同一份完整权重，多存只是互相覆盖。
+        from megatron.core import parallel_state as mpu
+
+        if mpu.get_tensor_model_parallel_rank() != 0:
+            return None
+
+        def _scalar_str(key: str, default: str) -> str:
+            """按行广播的非张量字段会以 NonTensorStack 取回，直接拼进文件名会是乱码。
+            解包方式同 _eagle3_scalar_global_step（那段 docstring 记了这个坑）。"""
+            value = tu.get_non_tensor_data(data, key, default=default)
+            if hasattr(value, "tolist"):
+                value = value.tolist()
+            while isinstance(value, (list, tuple)):
+                if not value:
+                    return default
+                value = value[0]
+            return str(value) if value is not None else default
+
+        step = _eagle3_scalar_global_step(data)
+        tag = _scalar_str("dump_tag", "unknown")
+        save_dir = _scalar_str("dump_dir", "/home/t00972278/draft_weight_debug")
+        os.makedirs(save_dir, exist_ok=True)
+        save_path = os.path.join(save_dir, f"draft_step{int(step):04d}_{tag}.pt")
+
+        from verl.models.eagle3.engine_support import export_draft_weights
+
+        # export_draft_weights 接收 state（不是 draft 模块），yield ("draft.<name>", tensor)
+        weights = {}
+        for name, tensor in export_draft_weights(state, dtype=torch.bfloat16):
+            clean = name[len("draft.") :] if name.startswith("draft.") else name
+            weights[clean] = tensor.detach().cpu()
+
+        torch.save(weights, save_path)
+        logger.warning("[Draft Snapshot] step=%s tag=%s saved %d tensors -> %s",
+                       step, tag, len(weights), save_path)
+        return None
+
+    @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     def snapshot_draft_teacher(self, data: TensorDict) -> None:
         """Snapshot the policy lm_head **before** update_actor runs.
 

@@ -985,6 +985,33 @@ class PPOTrainer(ABC):
         for key in self._DRAFT_METRIC_KEYS:
             metrics.setdefault(f"draft/{key}", 0.0)
 
+    def _save_draft_weights_snapshot(self, batch: KVBatchMeta, step: int, tag: str) -> None:
+        """落盘 draft 权重快照，用于对比训练前后是否真的更新。
+
+        实际落盘在 worker 侧（``engine_workers.dump_draft_weights``）：``engine._eagle3``
+        只存在于 worker 进程，driver 端的 ``RayWorkerGroup`` 是句柄，直接取
+        ``self.actor_rollout_wg.actor.engine`` 会抛
+        ``'RayWorkerGroup' object has no attribute 'actor'``（第一版就是这么失败的，
+        20260908 那轮 4 次尝试全挂）。
+
+        由 ``DRAFT_DUMP_WEIGHTS`` 环境变量控制，默认关闭 —— 单份约 763MB，
+        每次 draft 训练写两份，k=2 跑 100 步就是 76GB。
+        """
+        if os.environ.get("DRAFT_DUMP_WEIGHTS", "0") != "1":
+            return
+        try:
+            # batch 是 KVBatchMeta，非张量数据挂 extra_info（不是 tu.assign_non_tensor_data，
+            # 那个只吃 TensorDict，传 KVBatchMeta 会抛 "input dict must be a TensorDict"）。
+            # 紧贴 worker 调用前注入：extra_info 会被 tq.kv_batch_put 返回的新 meta 整体清空。
+            batch.extra_info["dump_tag"] = tag
+            batch.extra_info["global_steps"] = step
+            batch.extra_info["dump_dir"] = os.environ.get(
+                "DRAFT_DUMP_DIR", "/home/t00972278/draft_weight_debug"
+            )
+            self.actor_rollout_wg.dump_draft_weights(batch)
+        except Exception as e:
+            logger.warning("[Draft Snapshot] step=%s tag=%s 落盘失败: %s", step, tag, e)
+
     def _update_draft_deferred(self, batch: KVBatchMeta, metrics: dict) -> None:
         """v3：用本步采集的特征训练 draft（在 update_actor 之后调用）。
 
@@ -992,7 +1019,13 @@ class PPOTrainer(ABC):
         区别：后者会触发一次完整的 policy 前向来产 teacher；本方法不跑任何 policy 前向，
         teacher 由冻结的 lm_head 副本从已采集的 hidden 重建。
         """
+        # draft 训练前后各落一次权重快照（DRAFT_DUMP_WEIGHTS=1 时才生效）
+        self._save_draft_weights_snapshot(batch, step=self.global_steps, tag="before_draft_train")
+
         output = self.actor_rollout_wg.update_draft_deferred(batch)
+
+        self._save_draft_weights_snapshot(batch, step=self.global_steps, tag="after_draft_train")
+
         if output is None:
             logger.warning(
                 "[Serial Training] Step %s: 本步应训 draft，但 worker 没有返回指标。"
