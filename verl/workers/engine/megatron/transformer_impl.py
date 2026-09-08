@@ -697,7 +697,10 @@ class MegatronEngine(BaseEngine):
         state = getattr(self, "_eagle3", None)
         if state is None or not state.enabled:
             return
-        from verl.models.eagle3.engine_support import unwrap_draft
+        from verl.models.eagle3.engine_support import (
+            draft_optimizer_master_state,
+            unwrap_draft,
+        )
 
         draft = unwrap_draft(state.draft_raw if state.draft_raw is not None else state.draft_module)
         ckpt_dir = self._eagle3_draft_ckpt_dir(local_path)
@@ -726,6 +729,11 @@ class MegatronEngine(BaseEngine):
         payload = {
             "draft": draft_state,
             "optimizer": state.draft_optimizer.state_dict() if state.draft_optimizer is not None else None,
+            "optimizer_master_params": (
+                draft_optimizer_master_state(state.draft_optimizer)
+                if state.draft_optimizer is not None
+                else None
+            ),
             "world_size": world,
         }
         torch.save(payload, os.path.join(ckpt_dir, f"draft_rank{rank}.pt"))
@@ -745,7 +753,11 @@ class MegatronEngine(BaseEngine):
         path = os.path.join(ckpt_dir, f"draft_rank{rank}.pt")
         if not os.path.isfile(path):
             return
-        from verl.models.eagle3.engine_support import unwrap_draft
+        from verl.models.eagle3.engine_support import (
+            load_draft_optimizer_master_state,
+            sync_draft_model_to_master,
+            unwrap_draft,
+        )
 
         payload = torch.load(path, map_location="cpu", weights_only=False)
         world = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
@@ -760,6 +772,14 @@ class MegatronEngine(BaseEngine):
         draft.load_state_dict(payload["draft"], strict=False)
         if payload.get("optimizer") is not None and state.draft_optimizer is not None:
             state.draft_optimizer.load_state_dict(payload["optimizer"])
+        if state.draft_optimizer is not None:
+            restored_master = load_draft_optimizer_master_state(
+                state.draft_optimizer, payload.get("optimizer_master_params")
+            )
+            if not restored_master:
+                # Backward compatibility with checkpoints written before FP32
+                # master weights were persisted.
+                sync_draft_model_to_master(state.draft_optimizer)
         if rank == 0:
             logger.info("EAGLE3: restored draft shard(s) from %s", ckpt_dir)
 
