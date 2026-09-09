@@ -956,38 +956,21 @@ class PPOTrainer(ABC):
                 print(f"draft 的 {self.draft_steps} 训练完成")
                 print("*"*100)
                 print("*"*100)
-            else:
-                # k>1 时 draft 只在 global_steps % k == 0 那些步训练，其余步这些键根本不
-                # 存在，指标行就会时有时无（k=5 时只有 step 5/10/15... 有），画曲线会断。
-                # 这里为未训练的步补 0，让每一步都有值、曲线连续。
-                #
-                # 注意读数时的代价：0 不代表"loss 降到 0"，只代表"本步没训"。
-                # 于是 draft/draft_loss 的曲线会呈锯齿状（k-1 个 0 夹一个真实值），
-                # 跨步求平均也会被 0 拉低到真实值的 1/k 左右。要看真实的 loss 走势，
-                # 请只取非 0 点，或改看 draft/draft_updates>0 的那些步。
-                self._fill_draft_metrics_when_skipped(metrics)
+            # [20260908] 未训练的步不再补 0。
+            # 早先为了"每步都有值、曲线不断"而补 0，但代价更大：draft/draft_loss 变成
+            # k-1 个 0 夹一个真实值的锯齿，跨步平均被 0 拉低到真实值的约 1/k，
+            # 肉眼和聚合都读不出真实走势。现在改为只在真正训练的步写这些键 ——
+            # TensorBoard / jsonl 对缺失步是断点而非 0，曲线只连真实值。
 
         return batch
 
-    # draft 指标的键名，必须与 worker 侧 update_draft_deferred 产出的一致
-    # （engine_workers.py:1025-1032）。加前缀 "draft/" 后与真实训练步同名，
-    # 这样 TensorBoard / jsonl 里是同一条曲线，不会分裂成两条。
-    _DRAFT_METRIC_KEYS = (
-        "draft_loss",
-        "draft_loss_first",
-        "draft_loss_last",
-        "draft_updates",
-        "draft_windows",
-        "draft_time_s",
-    )
-
-    def _fill_draft_metrics_when_skipped(self, metrics: dict) -> None:
-        """未触发 draft 训练的步，把 draft 指标补 0，使每步都有值、曲线连续。
-
-        只填缺失的键：万一将来 draft 指标改由别处写入，这里不会覆盖真实值。
-        """
-        for key in self._DRAFT_METRIC_KEYS:
-            metrics.setdefault(f"draft/{key}", 0.0)
+    # [20260908] 已删除 _DRAFT_METRIC_KEYS / _fill_draft_metrics_when_skipped。
+    # 它们的用途是给未训练的步补 draft/* = 0，好让曲线每步都有值。实际效果相反：
+    # draft/draft_loss 变成 k-1 个 0 夹一个真实值的锯齿，跨步聚合被 0 拉低到
+    # 真实值的约 1/k，趋势读不出来。现在只在真正训练的步写这些键，缺失步在
+    # TensorBoard / jsonl 里是断点，曲线只连真实值。
+    # draft 指标的键名由 worker 侧 update_draft_deferred 单独产出
+    # （engine_workers.py:1025-1032），不再在 trainer 侧维护一份副本。
 
     def _save_draft_weights_snapshot(self, batch: KVBatchMeta, step: int, tag: str) -> None:
         """落盘 draft 权重快照，用于对比训练前后是否真的更新。
@@ -1037,10 +1020,8 @@ class PPOTrainer(ABC):
                 "或采集根本没有触发。",
                 self.global_steps,
             )
-            # 这一步本该训练却没拿到指标，同样补 0，否则"应训却失败"的步会在曲线上
-            # 留下空洞，和"按 k 跳过"的步混在一起分不清。draft_updates=0 是判据：
-            # 它为 0 说明本步没有任何 optimizer step，无论原因是跳过还是失败。
-            self._fill_draft_metrics_when_skipped(metrics)
+            # [20260908] 同样不再补 0：塞进去的 0 会和真实 loss 画在同一条曲线上，
+            # 反而掩盖走势。"应训却失败"这件事由上面的 logger.warning 报告，不进指标。
             return
 
         from verl.utils.metric import reduce_metrics

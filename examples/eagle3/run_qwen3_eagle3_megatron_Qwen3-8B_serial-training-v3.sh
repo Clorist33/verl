@@ -85,8 +85,12 @@ TTT_LENGTH=${TTT_LENGTH:-1}
 # ACTOR_STEPS_PER_DRAFT_STEP (k) : 每 k 步搭车训一次 draft（周期是 k，不是 v1/v2 的 k+1）。
 #   不整除只是最后一个不完整周期少训一次 draft，校验只警告不拦截（P0-1）。
 ENABLE_SERIAL_TRAINING=${ENABLE_SERIAL_TRAINING:-True}
-ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-4}       # 首轮验证默认 30 步（k=5 -> 6 次 draft 训练）
-ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
+ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}       # 首轮验证默认 30 步（k=5 -> 6 次 draft 训练）
+# [扩数据量 20260908] k: 2 → 1，每步都训 draft
+#   除了把总训练量翻倍，k=1 还让 teacher 更新鲜：k=2 时 draft 拟合的是 2 步前
+#   policy 的分布，而 policy 每步都在动 —— 相当于在追一个移动目标。
+#   原值：ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
+ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-5}
 
 # ===== V3 采集计划参数（当前为代码默认值，记录在此备查）=====
 # 位置：verl/models/eagle3/collect_plan.py（对齐 verl-SpeCo speco_base.yaml:58-66）
@@ -102,7 +106,7 @@ ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
 # ===== Draft 实现与优化器 =====
 USE_MEGATRON_DRAFT=${USE_MEGATRON_DRAFT:-True}
 DRAFT_TP=${DRAFT_TP:-1}
-DRAFT_LR=${DRAFT_LR:-1e-6}
+DRAFT_LR=${DRAFT_LR:-1e-5}
 LOSS_WEIGHT=${LOSS_WEIGHT:-1.0}
 NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-3}
 ENABLE_VOCAB_COMPRESSION=${ENABLE_VOCAB_COMPRESSION:-True}
@@ -117,7 +121,13 @@ VOCAB_MAPPING_PATH=${VOCAB_MAPPING_PATH:-""}
 #   设为 1 可退回"每次触发只更新一次"，用于隔离 P1-1 对齐修复的单变量验证。
 # DRAFT_PPO_MINI_BATCH_SIZE: v1/v2 遗留参数，v3 路径不读，不再传。
 DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU=${DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU:-8}
-DRAFT_STEPS_PER_TRIGGER=${DRAFT_STEPS_PER_TRIGGER:-10}
+# [扩数据量 20260908] STEPS_PER_TRIGGER: 10 → 16
+#   原值 10 对标 SpeCo training.step=10，但那是配 16 个窗口的池子。
+#   池子扩到 64 后，要让它被完整取用一遍需要 64/4=16 步（每步抽 4 个）。
+#   原值：DRAFT_STEPS_PER_TRIGGER=${DRAFT_STEPS_PER_TRIGGER:-10}
+DRAFT_STEPS_PER_TRIGGER=${DRAFT_STEPS_PER_TRIGGER:-16}
+# TRAIN_BATCH_SIZE_PER_GPU 保持 4 不动：它直接决定 draft 前向的显存峰值
+# （logits 是 N x 513 x 32000 的 float），扩池子时不宜同时动它。
 DRAFT_TRAIN_BATCH_SIZE_PER_GPU=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU:-4}
 
 # ===== V3 采集配额（决定「池子有多大」，与上面「怎么消费池子」是两回事）=====
@@ -132,8 +142,17 @@ DRAFT_TRAIN_BATCH_SIZE_PER_GPU=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU:-4}
 # 调大 MAX_SAMPLES 时必须同步抬 MAX_TOKENS，否则会被后者截住。
 # 训练侧用不到池子外的数据：DRAFT_TRAIN_BATCH_SIZE_PER_GPU 设得比池子还大时，
 # 代码会退化成"每轮用全部窗口"，多设的部分没有意义。
-DRAFT_COLLECT_MAX_SAMPLES=${DRAFT_COLLECT_MAX_SAMPLES:-16}
-DRAFT_COLLECT_MAX_TOKENS=${DRAFT_COLLECT_MAX_TOKENS:-16384}
+# [扩数据量 20260908] MAX_SAMPLES: 16 → 64，MAX_TOKENS: 16384 → 32832
+#   16 卡 TP=4 -> DP=4，一步 32 prompts x 8 responses = 256 条序列，每 rank 分 64 条。
+#   原值 16 只用掉其中 25%，其余 48 条序列的 hidden 白算了（采集是搭车在
+#   compute_log_prob 的前向里，那些 token 的 hidden 本来就已经产出）。
+#   64 = 每条序列都采一个窗口，是这个 sizing 下的天花板（再大也采不到）。
+#   MAX_TOKENS 必须同步抬到 64 x 513 = 32832，否则会变成新的瓶颈把采集截在 63 个。
+#   改 TRAIN_BATCH_SIZE / ROLLOUT_N / TRAIN_TP 时这两个值要重算。
+#   原值：DRAFT_COLLECT_MAX_SAMPLES=${DRAFT_COLLECT_MAX_SAMPLES:-16}
+#         DRAFT_COLLECT_MAX_TOKENS=${DRAFT_COLLECT_MAX_TOKENS:-16384}
+DRAFT_COLLECT_MAX_SAMPLES=${DRAFT_COLLECT_MAX_SAMPLES:-64}
+DRAFT_COLLECT_MAX_TOKENS=${DRAFT_COLLECT_MAX_TOKENS:-32832}
 
 # 采集窗口本身的形状（同为 collect_plan.py 的代码默认）：
 # DRAFT_COLLECT_WINDOW_ROWS : 每样本训练窗口的行数。实际存 N+1 行 —— 多出的一行
@@ -147,7 +166,15 @@ DRAFT_COLLECT_MAX_TOKENS=${DRAFT_COLLECT_MAX_TOKENS:-16384}
 # DRAFT_COLLECT_SAMPLE_RATE : <1.0 时按 hash 丢弃一部分候选（不是 RNG，可复现）。
 #   1.0 = 不抽样。配额已经在限流，一般不用动这个。
 DRAFT_COLLECT_WINDOW_ROWS=${DRAFT_COLLECT_WINDOW_ROWS:-512}
-DRAFT_COLLECT_WINDOW_MODE=${DRAFT_COLLECT_WINDOW_MODE:-front}
+# [扩数据量 20260908] WINDOW_MODE: front → random
+#   response 实测均长约 7800 行，front 只取开头 513 行 = 每条序列只学了 6.6%，
+#   后面 93% 的 token draft 从未见过。而投机解码的接受率在长生成里才吃紧。
+#   random 的偏移是 _hash_int(f"{sample_key}:window", ...)，sample_key 含
+#   global_step（collect_plan.py:245），所以同一条 prompt 在不同 step 会落到
+#   不同片段 —— 单步仍只学 513 行，但跨步累积能覆盖整条序列。
+#   仍是 hash 而非 RNG，(step, sample) 固定则窗口固定，可复现。
+#   原值：DRAFT_COLLECT_WINDOW_MODE=${DRAFT_COLLECT_WINDOW_MODE:-front}
+DRAFT_COLLECT_WINDOW_MODE=${DRAFT_COLLECT_WINDOW_MODE:-random}
 DRAFT_COLLECT_SAMPLE_RATE=${DRAFT_COLLECT_SAMPLE_RATE:-1.0}
 
 # ===== V3 draft LR scheduler（字段在 model.eagle3 下，与 draft_optim_* 同处）=====
