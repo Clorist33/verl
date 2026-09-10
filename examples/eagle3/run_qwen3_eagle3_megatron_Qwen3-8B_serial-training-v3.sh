@@ -90,7 +90,7 @@ ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}       # 首轮验证默认 30 
 #   除了把总训练量翻倍，k=1 还让 teacher 更新鲜：k=2 时 draft 拟合的是 2 步前
 #   policy 的分布，而 policy 每步都在动 —— 相当于在追一个移动目标。
 #   原值：ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
-ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-5}
+ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-1}
 
 # ===== V3 采集计划参数（当前为代码默认值，记录在此备查）=====
 # 位置：verl/models/eagle3/collect_plan.py（对齐 verl-SpeCo speco_base.yaml:58-66）
