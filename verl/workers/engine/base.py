@@ -145,7 +145,7 @@ class BaseEngine:
         maybe_fix_3d_position_ids(data)
 
         with torch.no_grad():
-            outputs = self.forward_backward_batch(data, loss_function, forward_only=True)
+            outputs = self.forward_backward_batch(data, loss_function, forward_only=True)   # 跳转到transformer_impl.py 的 forward_backward_batch(forward_only=True)
         return outputs
 
     def get_per_tensor_param(self) -> tuple[Generator[tuple[str, torch.Tensor], None, None], Optional[dict]]:

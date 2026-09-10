@@ -893,7 +893,7 @@ class MegatronEngine(BaseEngine):
             seq_length=1,  # the communication shape is obtained via p2p comm
             micro_batch_size=1,  # the communication shape is obtained via p2p comm
             forward_only=forward_only,
-        )
+        )            #  Megatron 的 PP 调度器
 
         # EAGLE3: backward the stashed L_draft + step the independent draft optimizer.
         # draft graph is rooted at the detached aux hidden, so it is independent of

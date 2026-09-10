@@ -871,8 +871,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # for, so it is where draft features get harvested. Opening the store
         # before the forward and leaving it filled afterwards is the whole
         # handoff -- update_draft_deferred drains it later in the same step.
-        self._eagle3_open_collection(data)
-        output = self.actor.infer_batch(data)
+        self._eagle3_open_collection(data)    # 只是打开eagle3采集数据的开关（计算teacher-logits的hiddenstates，draft的输入所需的hiddenstates）
+        output = self.actor.infer_batch(data)    # 从这里开始真的往下走，会跳转到engine/base.py 的 infer_batch()
 
         return output.cpu() if output is not None else None
 
