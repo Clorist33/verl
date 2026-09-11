@@ -121,13 +121,9 @@ class Eagle3Config(BaseConfig):
     draft_pipeline_stage: str = "last"  # which PP stage hosts draft
     allow_pp_gt_1: bool = False  # first version gate: only PP=1 supported
 
-    # ---- draft implementation choice ----
-    use_megatron_draft: bool = False  # True = MegatronModule + TP support; False = nn.Module + DDP (default)
-    # When True, draft uses TransformerBlock and supports TP cutting (saves ~2.2GB/card with TP=4)
-    # When False, draft uses plain nn.Module (current stable implementation, no TP)
-    # Draft TP degree (only used when use_megatron_draft=True). 0 = auto: follow policy TP,
-    # capped down to a divisor of num_query_groups (QKV-fusion constraint). A smaller
-    # explicit divisor builds a dedicated draft TP sub-group (PP=1/CP=1 only; Step 7 HW-pending).
+    # Draft TP degree. 0 = auto: follow policy TP, capped down to a divisor of
+    # num_query_groups (QKV-fusion constraint). A smaller explicit divisor builds a
+    # dedicated draft TP sub-group (PP=1/CP=1 only; Step 7 HW-pending).
     draft_tensor_parallel_size: int = 0
 
     def __post_init__(self):

@@ -99,7 +99,6 @@ ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-5}
 # ActorConfig 未定义该字段时走上述默认）；要改需改代码默认值。
 
 # ===== Draft 实现与优化器 =====
-USE_MEGATRON_DRAFT=${USE_MEGATRON_DRAFT:-True}
 DRAFT_TP=${DRAFT_TP:-1}
 DRAFT_LR=${DRAFT_LR:-1e-6}
 LOSS_WEIGHT=${LOSS_WEIGHT:-1.0}
@@ -215,7 +214,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
     echo "draft       : ${DRAFT_PATH}"
     echo "serial      : enable=${ENABLE_SERIAL_TRAINING} actor_steps=${ACTOR_TRAINING_STEPS} k=${ACTOR_STEPS_PER_DRAFT_STEP}"
     echo "collect     : max_samples/rank=${DRAFT_COLLECT_MAX_SAMPLES} max_tokens/rank=${DRAFT_COLLECT_MAX_TOKENS} window=${DRAFT_COLLECT_WINDOW_ROWS}(+1) mode=${DRAFT_COLLECT_WINDOW_MODE} rate=${DRAFT_COLLECT_SAMPLE_RATE} 长度门=$((DRAFT_COLLECT_WINDOW_ROWS + 1))"
-    echo "draft       : megatron=${USE_MEGATRON_DRAFT} tp=${DRAFT_TP} lr=${DRAFT_LR} deferred_chunk=${DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU} ttt=${TTT_LENGTH}"
+    echo "draft       : tp=${DRAFT_TP} lr=${DRAFT_LR} deferred_chunk=${DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU} ttt=${TTT_LENGTH}"
     echo "draft_inner : steps_per_trigger=${DRAFT_STEPS_PER_TRIGGER} batch_per_gpu=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU} (总 draft step = ${ACTOR_TRAINING_STEPS}/${ACTOR_STEPS_PER_DRAFT_STEP} x ${DRAFT_STEPS_PER_TRIGGER})"
     echo "draft_sched : type=${DRAFT_LR_SCHEDULER_TYPE} warmup=${DRAFT_LR_WARMUP_STEPS} decay=${DRAFT_LR_DECAY_STEPS} min_ratio=${DRAFT_LR_MIN_RATIO}"
     echo "vocab       : compression=${ENABLE_VOCAB_COMPRESSION} draft_vocab=${DRAFT_VOCAB_SIZE}"
@@ -271,7 +270,6 @@ MODEL=(
     actor_rollout_ref.model.eagle3.ttt_length=${TTT_LENGTH}
     actor_rollout_ref.model.eagle3.draft_pipeline_stage=last
     actor_rollout_ref.model.eagle3.allow_pp_gt_1=False
-    actor_rollout_ref.model.eagle3.use_megatron_draft=${USE_MEGATRON_DRAFT}
     actor_rollout_ref.model.eagle3.draft_tensor_parallel_size=${DRAFT_TP}
 )
 

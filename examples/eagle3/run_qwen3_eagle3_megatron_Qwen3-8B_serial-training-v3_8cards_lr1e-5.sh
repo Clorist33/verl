@@ -79,7 +79,6 @@ ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-20}       # 8 卡下用 20 步跑�
 ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
 
 # ===== Draft 实现与优化器 =====
-USE_MEGATRON_DRAFT=${USE_MEGATRON_DRAFT:-True}
 DRAFT_TP=${DRAFT_TP:-1}
 DRAFT_LR=${DRAFT_LR:-1e-5}                # ★ 本组固定 1e-5
 LOSS_WEIGHT=${LOSS_WEIGHT:-1.0}
@@ -165,7 +164,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
     echo "npu         : ${ASCEND_RT_VISIBLE_DEVICES}"
     echo "ray_tmpdir  : ${RAY_TMPDIR}"
     echo "serial      : enable=${ENABLE_SERIAL_TRAINING} actor_steps=${ACTOR_TRAINING_STEPS} k=${ACTOR_STEPS_PER_DRAFT_STEP}"
-    echo "draft       : megatron=${USE_MEGATRON_DRAFT} tp=${DRAFT_TP} lr=${DRAFT_LR}"
+    echo "draft       : tp=${DRAFT_TP} lr=${DRAFT_LR}"
     echo "draft_inner : steps_per_trigger=${DRAFT_STEPS_PER_TRIGGER} batch_per_gpu=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU}"
     echo "draft_sched : type=${DRAFT_LR_SCHEDULER_TYPE} warmup=${DRAFT_LR_WARMUP_STEPS} decay=${DRAFT_LR_DECAY_STEPS} min_ratio=${DRAFT_LR_MIN_RATIO}"
     echo "rollout     : spec_decode=${EAGLE3_ENABLE_ROLLOUT} num_spec_tokens=${NUM_SPEC_TOKENS} n=${n_resp_per_prompt} gen_tp=${gen_tp}"
@@ -222,7 +221,6 @@ MODEL=(
     actor_rollout_ref.model.eagle3.ttt_length=${TTT_LENGTH}
     actor_rollout_ref.model.eagle3.draft_pipeline_stage=last
     actor_rollout_ref.model.eagle3.allow_pp_gt_1=False
-    actor_rollout_ref.model.eagle3.use_megatron_draft=${USE_MEGATRON_DRAFT}
     actor_rollout_ref.model.eagle3.draft_tensor_parallel_size=${DRAFT_TP}
 )
 

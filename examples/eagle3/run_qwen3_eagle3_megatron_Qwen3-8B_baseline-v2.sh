@@ -200,7 +200,7 @@ DATA=(
 
 # 比 v1 多了 num_speculative_tokens 和 method（enable_rollout=True 的必需项）。
 # 仍然没有 draft_optim_* / draft_collect_* / draft_lr_* / ttt_length / loss_weight
-# / enable_vocab_compression / draft_vocab_size / use_megatron_draft 等 ——
+# / enable_vocab_compression / draft_vocab_size 等 ——
 # 那些只被训练路径读，enable_train=False 时 setup_eagle3_training 直接 early-return。
 MODEL=(
     actor_rollout_ref.model.path="${POLICY_PATH}"

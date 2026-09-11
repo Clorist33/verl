@@ -4,7 +4,7 @@
 # First-version gate: only PP>1 is blocked (engine_support.py:143). TP/EP/ETP are
 # unrestricted. The draft has its own independent optimizer; by default it is a
 # replicated nn.Module (untouched by policy tensor/expert parallelism), or -- with
-# USE_MEGATRON_DRAFT=True -- a MegatronModule whose backbone is TP-sharded.
+# Draft is a MegatronModule whose backbone is TP-sharded.
 #
 # TWO model paths are passed SEPARATELY (they are NOT one combined input):
 #   actor_rollout_ref.model.path                        -> POLICY (weights required)
@@ -160,14 +160,9 @@ ENABLE_SERIAL_TRAINING=${ENABLE_SERIAL_TRAINING:-True}
 ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}
 ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-5}
 
-# Draft implementation backend:
-#   False (default) = plain nn.Module (LlamaForCausalLMEagle3), REPLICATED, DDP over DP
-#                     group. Stable path. No TP -> full 278M params + AdamW state per card.
-#   True            = MegatronModule (MegatronEagle3DraftModel), TransformerBlock is
-#                     TP-sharded like the policy -> ~2.2GB/card less at TP=4. Requires the
-#                     draft build + HF->Megatron weight map to be complete (in progress).
-USE_MEGATRON_DRAFT=${USE_MEGATRON_DRAFT:-True}
-# Draft TP degree (only when USE_MEGATRON_DRAFT=True). Controls how many ways the draft
+# Draft implementation: MegatronModule (MegatronEagle3DraftModel), TransformerBlock is
+# TP-sharded like the policy -> ~2.2GB/card less at TP=4.
+# Draft TP degree. Controls how many ways the draft
 # backbone (qkv/proj/mlp/lm_head) is tensor-parallel sharded:
 #   0 (default) = auto: follow policy TP (TRAIN_TP), auto-capped to a divisor of the
 #                 draft's num_query_groups (=4 here) so the QKV fusion stays valid
@@ -289,7 +284,6 @@ MODEL=(
     actor_rollout_ref.model.eagle3.ttt_length=${TTT_LENGTH}
     actor_rollout_ref.model.eagle3.draft_pipeline_stage=last
     actor_rollout_ref.model.eagle3.allow_pp_gt_1=False
-    actor_rollout_ref.model.eagle3.use_megatron_draft=${USE_MEGATRON_DRAFT}
     actor_rollout_ref.model.eagle3.draft_tensor_parallel_size=${DRAFT_TP}
 )
 

@@ -158,13 +158,8 @@ eagle3:
 
   allow_pp_gt_1: False
 
-  # draft implementation backend (P6): True = MegatronModule + TP-sharded backbone;
-  # False = plain nn.Module + DDP (default, stable). Must be in this struct or Hydra
-  # rejects the launch-script override (see P5-09 startup pitfall).
-  use_megatron_draft: False
-
-  # draft TP degree (use_megatron_draft=True only). 0 = auto (follow policy TP, capped
-  # to a divisor of num_query_groups). Smaller divisor -> dedicated draft TP sub-group.
+  # draft TP degree. 0 = auto (follow policy TP, capped to a divisor of
+  # num_query_groups). Smaller divisor -> dedicated draft TP sub-group.
   draft_tensor_parallel_size: 0
 
 # LoRA (Low-Rank Adaptation) configuration for parameter-efficient fine-tuning

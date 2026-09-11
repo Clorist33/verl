@@ -13,10 +13,12 @@
 # limitations under the License.
 """EAGLE3 online draft-model training (Megatron backend).
 
-Self-written draft (route 2), referencing verl-SpeCo ``LlamaForCausalLMEagle3``;
-no modelopt dependency. See eagle3_开发方案设计5.0.html / verl_eagle3.md.
+The draft is ``MegatronEagle3DraftModel`` (``draft_megatron.py``): a MegatronModule
+whose TransformerBlock is TP-sharded like the policy. No modelopt dependency.
+See eagle3_开发方案设计5.0.html / verl_eagle3.md.
+
+Deliberately no eager model imports here: ``draft_megatron`` needs ``megatron.core``,
+and importing it from this ``__init__`` would make ``import verl.models.eagle3`` a
+hard Megatron dependency. All call sites use submodule imports, e.g.
+``from verl.models.eagle3.draft_megatron import MegatronEagle3DraftModel``.
 """
-
-from .draft_mcore import LlamaForCausalLMEagle3, resolve_eagle3_num_aux_hidden_states
-
-__all__ = ["LlamaForCausalLMEagle3", "resolve_eagle3_num_aux_hidden_states"]

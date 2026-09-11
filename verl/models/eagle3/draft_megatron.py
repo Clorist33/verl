@@ -17,7 +17,7 @@
 Ported from /home/t00972278/lilac/verl/verl/workers/eagle/draft_model.py
 and adapted to current verl EAGLE3 architecture.
 
-Key differences from draft_mcore.py:
+Key differences from the removed nn.Module draft (draft_mcore.py):
   - Base: MegatronModule (supports TP) instead of nn.Module
   - Decoder: Megatron TransformerBlock instead of HF LlamaDecoderLayer
   - Format: (S, B, H) instead of (B, S, H)

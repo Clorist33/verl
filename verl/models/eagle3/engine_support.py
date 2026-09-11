@@ -92,40 +92,16 @@ def build_draft_hf_config(policy_hf_config, eagle3_cfg, pad_token_id=None):
 
 def build_draft_module(policy_hf_config, eagle3_cfg, device, dtype=torch.bfloat16,
                        num_aux_hidden_states=None, pad_token_id=None):
-    """Construct the self-written draft, load ckpt weights + vocab mapping.
+    """Construct the draft (``MegatronEagle3DraftModel``), load ckpt weights + vocab mapping.
 
-    Two backends, selected by ``eagle3_cfg.use_megatron_draft``:
-      * False (default): plain ``nn.Module`` (LlamaForCausalLMEagle3), replicated,
-        DDP for data parallelism. Stable path.
-      * True: ``MegatronEagle3DraftModel`` whose TransformerBlock is TP-sharded like
-        the policy (saves ~2.2GB/card at TP=4).
+    The draft's TransformerBlock is TP-sharded like the policy (saves ~2.2GB/card
+    at TP=4).
 
     Returns the draft module on ``device`` (NOT yet DDP-wrapped)."""
-    if getattr(eagle3_cfg, "use_megatron_draft", False):
-        return _build_megatron_draft(
-            policy_hf_config, eagle3_cfg, device, dtype=dtype, pad_token_id=pad_token_id,
-            num_aux_hidden_states=num_aux_hidden_states,
-        )
-
-    from verl.models.eagle3.draft_mcore import LlamaForCausalLMEagle3
-
-    draft_config = build_draft_hf_config(policy_hf_config, eagle3_cfg, pad_token_id=pad_token_id)
-    draft = LlamaForCausalLMEagle3(draft_config, attention_backend="sdpa")
-
-    # load draft ckpt weights if present (best-effort; missing keys tolerated)
-    _maybe_load_draft_weights(draft, eagle3_cfg.draft_model_path)
-
-    # vocab mapping: explicit path overrides; else rely on ckpt-provided / identity
-    if eagle3_cfg.vocab_mapping_path:
-        draft.load_vocab_mapping(eagle3_cfg.vocab_mapping_path)
-
-    draft = draft.to(device=device, dtype=dtype)
-    # RoPE inv_freq must be rebuilt on the target device/dtype (esp. NPU)
-    try:
-        draft.reset_rope_buffers(dtype=torch.float32)
-    except Exception as e:  # pragma: no cover
-        logger.warning("eagle3: reset_rope_buffers failed: %r", e)
-    return draft
+    return _build_megatron_draft(
+        policy_hf_config, eagle3_cfg, device, dtype=dtype, pad_token_id=pad_token_id,
+        num_aux_hidden_states=num_aux_hidden_states,
+    )
 
 
 def _get_rope_theta(hf_config, default: float = 10000.0) -> float:
@@ -367,32 +343,6 @@ def _build_megatron_draft(policy_hf_config, eagle3_cfg, device, dtype=torch.bflo
     return draft
 
 
-def _maybe_load_draft_weights(draft, draft_path):
-    """Load draft ckpt weights by name intersection (best-effort)."""
-    import glob
-
-    if not draft_path or not os.path.isdir(draft_path):
-        logger.warning("eagle3: draft_model_path %r not a local dir; skip weight load", draft_path)
-        return
-    state = {}
-    # safetensors first
-    try:
-        from safetensors.torch import load_file
-
-        for f in sorted(glob.glob(os.path.join(draft_path, "*.safetensors"))):
-            state.update(load_file(f))
-    except Exception:
-        pass
-    if not state:
-        for f in sorted(glob.glob(os.path.join(draft_path, "*.bin"))):
-            state.update(torch.load(f, map_location="cpu"))
-    if not state:
-        logger.warning("eagle3: no weight files found in %r; draft uses random init", draft_path)
-        return
-    missing, unexpected = draft.load_state_dict(state, strict=False)
-    logger.info("eagle3: loaded draft weights (missing=%d, unexpected=%d)", len(missing), len(unexpected))
-
-
 class Eagle3TrainingState:
     """Holds the draft module, its optimizer, and the hidden-capture handle.
 
@@ -632,12 +582,17 @@ def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3Training
 
     # =================================================
     # 可选激活重计算（省 draft 前向的激活显存）
-    # Optional: activation-checkpoint the draft backbone to cut the draft-path
-    # activation peak (P5-09). Default off (unchanged behavior); flag lives on the
-    # raw module and is honored inside draft_mcore.forward (ttt==1 + training only).
-    if getattr(eagle3_cfg, "draft_forward_checkpoint", False):    # draft_forward_checkpoint=True的时候会开启draft的重计算，默认false，不开启draft的重计算
+    #
+    # 注意：本标志目前【无效】。它原本由 nn.Module draft（draft_mcore.forward）消费，
+    # 那条路径已删除；MegatronEagle3DraftModel 没有实现 forward checkpoint。标志仍然
+    # 挂上去是为了在 draft_megatron 补上重计算后能直接生效，但现在开启它不会省任何显存，
+    # 所以这里用 warning 明说，避免"以为开了重计算实际没开"。
+    if getattr(eagle3_cfg, "draft_forward_checkpoint", False):
         draft_raw._use_forward_checkpoint = True
-        logger.info("eagle3: draft backbone activation-checkpointing ENABLED")
+        logger.warning(
+            "eagle3: draft_forward_checkpoint=True 但 Megatron draft 尚未实现 forward "
+            "checkpoint，本标志当前无效果（不会降低 draft 前向的激活显存）。"
+        )
 
     
     # =================================================
@@ -911,12 +866,8 @@ def export_draft_weights(state, dtype=None):
     (``vllm_rollout/utils.py:_split_weights_by_draft_prefix``) strips the
     ``draft.`` prefix and routes these to the vLLM/SGLang drafter.
 
-    For Megatron draft (MegatronEagle3DraftModel):
-      - Performs TP all-gather for sharded weights (linear_qkv, linear_fc1, etc.)
-      - Converts Megatron format to HF format (unfuse qkv/gate_up, rename keys)
-
-    For HF draft (plain nn.Module):
-      - No TP, weights are already full tensors; exports directly
+    Performs TP all-gather for sharded weights (linear_qkv, linear_fc1, etc.) and
+    converts Megatron format to HF format (unfuse qkv/gate_up, rename keys).
 
     NOTE: parameter *names* here are HF-style after conversion (``embed_tokens.weight``,
     ``midlayer.self_attn.q_proj.weight``, ``fc.weight``, ``lm_head.weight``,
@@ -931,61 +882,45 @@ def export_draft_weights(state, dtype=None):
 
     draft = unwrap_draft(state.draft_module)
 
-    # Check if this is a Megatron draft (needs TP gather + format conversion)
-    from verl.models.eagle3.draft_megatron import MegatronEagle3DraftModel
-    is_megatron_draft = isinstance(draft, MegatronEagle3DraftModel)
+    # Megatron draft: gather TP shards + convert to HF format
+    from verl.models.eagle3.draft_megatron_weights import map_megatron_to_hf_draft
 
-    if is_megatron_draft:
-        # Megatron draft: gather TP shards + convert to HF format
-        from verl.models.eagle3.draft_megatron_weights import map_megatron_to_hf_draft
+    # Collect Megatron state dict
+    megatron_state = {}
+    for name, param in draft.named_parameters():
+        megatron_state[name] = param.detach()
+    for name, buf in draft.named_buffers():
+        if name.endswith(("t2d", "d2t")):
+            megatron_state[name] = buf.detach()
 
-        # Collect Megatron state dict
-        megatron_state = {}
-        for name, param in draft.named_parameters():
-            megatron_state[name] = param.detach()
-        for name, buf in draft.named_buffers():
-            if name.endswith(("t2d", "d2t")):
-                megatron_state[name] = buf.detach()
+    # Get draft config for unfusing
+    # Assume draft uses same head config as policy's first layer
+    config = draft.config
+    num_heads = config.num_attention_heads
+    num_groups = getattr(config, "num_query_groups", num_heads)
+    # head_dim = config.hidden_size // num_heads
+    head_dim = getattr(config, "kv_channels", config.hidden_size // config.num_attention_heads)
+    tp_group = draft.tp_group  # Draft's own TP group (may differ from policy)
 
-        # Get draft config for unfusing
-        # Assume draft uses same head config as policy's first layer
-        config = draft.config
-        num_heads = config.num_attention_heads
-        num_groups = getattr(config, "num_query_groups", num_heads)
-        # head_dim = config.hidden_size // num_heads
-        head_dim = getattr(config, "kv_channels", config.hidden_size // config.num_attention_heads)
-        tp_group = draft.tp_group  # Draft's own TP group (may differ from policy)
+    # Convert Megatron -> HF
+    hf_state = map_megatron_to_hf_draft(
+        megatron_state,
+        num_heads=num_heads,
+        num_groups=num_groups,
+        head_dim=head_dim,
+        tp_group=tp_group
+    )
 
-        # Convert Megatron -> HF
-        hf_state = map_megatron_to_hf_draft(
-            megatron_state,
-            num_heads=num_heads,
-            num_groups=num_groups,
-            head_dim=head_dim,
-            tp_group=tp_group
-        )
-
-        # Yield HF-format weights
-        for name, tensor in hf_state.items():
-            # vLLM-Ascend replaces the draft embedding module with the target
-            # embedding during EAGLE initialization. Sending this frozen,
-            # initialization-time copy after an actor update would therefore
-            # overwrite the freshly synchronized target embedding.
-            if _is_shared_draft_weight(name):
-                continue
-            t = _cast_draft_export_tensor(tensor, dtype)
-            yield f"draft.{name}", t
-    else:
-        # HF draft: plain nn.Module, no TP, export directly
-        for name, param in draft.named_parameters():
-            if _is_shared_draft_weight(name):
-                continue
-            t = _cast_draft_export_tensor(param.detach(), dtype)
-            yield f"draft.{name}", t
-        for name, buf in draft.named_buffers():
-            # include t2d/d2t vocab-mapping buffers (skip transient rope caches)
-            if name.endswith(("t2d", "d2t")):
-                yield f"draft.{name}", buf.detach()
+    # Yield HF-format weights
+    for name, tensor in hf_state.items():
+        # vLLM-Ascend replaces the draft embedding module with the target
+        # embedding during EAGLE initialization. Sending this frozen,
+        # initialization-time copy after an actor update would therefore
+        # overwrite the freshly synchronized target embedding.
+        if _is_shared_draft_weight(name):
+            continue
+        t = _cast_draft_export_tensor(tensor, dtype)
+        yield f"draft.{name}", t
 
 
 @torch.no_grad()

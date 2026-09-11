@@ -53,7 +53,6 @@ NUM_SPEC_TOKENS=${NUM_SPEC_TOKENS:-3}
 
 # ===== 关键修复：Draft TP 对齐 =====
 DRAFT_TP=${DRAFT_TP:-4}  # 修复：从 2 改为 4，与 policy TP 一致
-USE_MEGATRON_DRAFT=${USE_MEGATRON_DRAFT:-True}
 
 # ===== 硬件配置 =====
 train_tp=${TRAIN_TP:-4}
@@ -135,7 +134,6 @@ MODEL=(
     actor_rollout_ref.model.eagle3.ttt_length=1
     actor_rollout_ref.model.eagle3.draft_pipeline_stage=last
     actor_rollout_ref.model.eagle3.allow_pp_gt_1=False
-    actor_rollout_ref.model.eagle3.use_megatron_draft=${USE_MEGATRON_DRAFT}
     actor_rollout_ref.model.eagle3.draft_tensor_parallel_size=${DRAFT_TP}
 )
 
