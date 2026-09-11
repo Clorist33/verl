@@ -332,17 +332,16 @@ def _build_megatron_draft(policy_hf_config, eagle3_cfg, device, dtype=torch.bflo
     )
     draft = draft.to(device=device, dtype=dtype)
 
-    
-    # 打印结构（可注释）
-    print("=" * 80)
-    print("EAGLE3 Draft Model Structure (with shapes):")
-    print("=" * 80)
-    for name, param in draft.named_parameters():
-        print(f"{name:60s} {tuple(param.shape)}")
-    print("-" * 80)
-    for name, buf in draft.named_buffers():
-        print(f"{name:60s} (buffer) {tuple(buf.shape)}")
-    print("=" * 80)
+    # 结构 dump：排查 TP 切分（尤其 linear_fc1 的 gate/up 布局）时很有用，但每卡
+    # 30+ 行，默认关闭。EAGLE3_DUMP_DRAFT_STRUCTURE=1 打开，且只 rank 0 输出。
+    if os.getenv("EAGLE3_DUMP_DRAFT_STRUCTURE", "0") == "1":
+        import torch.distributed as _dist
+
+        if not (_dist.is_available() and _dist.is_initialized()) or _dist.get_rank() == 0:
+            lines = ["EAGLE3 draft structure (shapes):"]
+            lines += [f"  {n:60s} {tuple(p.shape)}" for n, p in draft.named_parameters()]
+            lines += [f"  {n:60s} (buffer) {tuple(b.shape)}" for n, b in draft.named_buffers()]
+            logger.warning("\n".join(lines))
 
 
     # ===============================================

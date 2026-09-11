@@ -282,7 +282,7 @@ class MegatronEngine(BaseEngine):
 
         if torch.distributed.get_rank() == 0:
             if tf_config is not None:
-                print(f"TF config: {tf_config}")
+                logger.debug("TF config: %s", tf_config)
         self.tf_config = tf_config
 
         from verl.workers.config.megatron_peft import get_peft_cls
@@ -342,7 +342,7 @@ class MegatronEngine(BaseEngine):
             peft_config=self.model_config.get("lora", None),
         )
         self.tf_config = updated_tf_config
-        print(f"module: {len(module)}")
+        logger.debug("megatron module count: %d", len(module))
 
         if self.engine_config.use_dist_checkpointing:
             load_mcore_dist_weights(
@@ -363,7 +363,7 @@ class MegatronEngine(BaseEngine):
             print_model_size(module[0])
 
         if self.enable_routing_replay:
-            print(f"routing replay layers: {len(RouterReplay.router_instances)}")
+            logger.debug("routing replay layers: %d", len(RouterReplay.router_instances))
 
         return module
 

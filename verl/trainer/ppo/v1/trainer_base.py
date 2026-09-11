@@ -848,12 +848,6 @@ class PPOTrainer(ABC):
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
             self.on_sample_end()
 
-        print("*"*100)
-        print("*"*100)
-        print("replay buffer跑完"*100)
-        print("*"*100)
-        print("*"*100)
-
         # 4. [OPTIONAL] compute reward score with colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None:
             with marked_timer("reward", timing_raw, color="yellow"):
@@ -861,12 +855,6 @@ class PPOTrainer(ABC):
 
         # 5. balance batch across data parallel groups
         batch = self._balance_batch(batch, metrics=metrics)
-
-        print("*"*100)
-        print("*"*100)
-        print("balance batch跑完"*100)
-        print("*"*100)
-        print("*"*100)
 
         # ========== v3：只有一种步，draft 每 k 步搭一次车 ==========
         # v1/v2 在这里分流成「Actor 步」和「Draft 步」，而 rollout 在 :790 早已跑完，
@@ -933,13 +921,8 @@ class PPOTrainer(ABC):
 
             # === 增加 Actor 步数 ===
             self.actor_steps += 1
-            logger.debug(f"[Serial Training] Global Step {self.global_steps}: "
-                        f"Actor step {self.actor_steps}/{self.actor_training_steps}")
-            print("*"*100)
-            print("*"*100)
-            print(f"actor 的 {self.actor_steps} 训练完成")
-            print("*"*100)
-            print("*"*100)
+            logger.info(f"[Serial Training] Global Step {self.global_steps}: "
+                        f"Actor step {self.actor_steps}/{self.actor_training_steps} 完成")
 
             # 12. draft 训练：必须在 update_actor **之后**。
             #     此时 policy 的激活与梯度已释放，draft 训练的显存与 policy 峰值错开
@@ -949,13 +932,8 @@ class PPOTrainer(ABC):
                 with marked_timer("update_draft", timing_raw, color="purple"):
                     self._update_draft_deferred(batch, metrics=metrics)
                 self.draft_steps += 1
-                logger.debug(f"[Serial Training] Global Step {self.global_steps}: "
-                            f"Draft step {self.draft_steps}/{self.draft_training_steps}")
-                print("*"*100)
-                print("*"*100)
-                print(f"draft 的 {self.draft_steps} 训练完成")
-                print("*"*100)
-                print("*"*100)
+                logger.info(f"[Serial Training] Global Step {self.global_steps}: "
+                            f"Draft step {self.draft_steps}/{self.draft_training_steps} 完成")
             # [20260908] 未训练的步不再补 0。
             # 早先为了"每步都有值、曲线不断"而补 0，但代价更大：draft/draft_loss 变成
             # k-1 个 0 夹一个真实值的锯齿，跨步平均被 0 拉低到真实值的约 1/k，
