@@ -878,10 +878,10 @@ class PPOTrainer(ABC):
             # （返回全新 KVBatchMeta，extra_info 为空），所以这里设的标志活不到
             # _update_actor。必须同时存到 self 上，由 _update_actor 重新注入。
             #
-            # draft 永远不在 policy 前向里训练（train_draft_only 恒 False，
-            # enable_draft_training 恒 False）：v3 的 draft 训练发生在
-            # update_actor 之后的独立入口，靠 eagle3_collect_only 采到的特征驱动。
-            self._eagle3_serial_flags = {'enable_draft_training': False, 'train_draft_only': False}
+            # draft 永远不在 policy 前向里训练（enable_draft_training 恒 False）：
+            # v3 的 draft 训练发生在 update_actor 之后的独立入口，靠
+            # eagle3_collect_only 采到的特征驱动。
+            self._eagle3_serial_flags = {'enable_draft_training': False}
             batch.extra_info.update(self._eagle3_serial_flags)
             batch.extra_info["eagle3_collect_only"] = train_draft         # draft训练数据采集总闸
             batch.extra_info["global_steps"] = self.global_steps

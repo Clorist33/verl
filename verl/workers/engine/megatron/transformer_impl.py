@@ -899,17 +899,16 @@ class MegatronEngine(BaseEngine):
         # draft graph is rooted at the detached aux hidden, so it is independent of
         # the policy backward above.
         #
-        # 【为什么不是单纯的 `not forward_only`】串行 Draft 步必须 forward_only=True：
-        # 它没有 old_log_probs/advantages 跑不了 ppo_loss，只能 loss_function=None，
-        # 而 :1324 有硬断言 `assert forward_only`。若守卫只认 `not forward_only`，
-        # 串行就走不进这里，只能在 forward_backward_batch **外面**手工补一次调用——
-        # 那已经在 :936 postprocess_batch_func 之后，会跳过 append_to_dict 对 metrics
-        # 的 list 包装，裸 float 进 allgather_dict_into_dict 后被 train_mini_batch:326
-        # 的 chain.from_iterable 炸掉（'float' object is not iterable）。详见 优化16。
+        # 守卫是 `not forward_only`，所以只有训练步（train_batch，base.py:127）会进；
+        # 采集步（infer_batch，base.py:148，forward_only=True）不进 —— 采集只把 hidden
+        # 存到 host，不训 draft。
         #
-        # 并行恒为 forward_only=False，`not forward_only` 短路为 True，本行对并行零影响。
-        _draft_only = tu.get_non_tensor_data(data, key="train_draft_only", default=False)
-        if (not forward_only or _draft_only) and getattr(self, "_eagle3", None) is not None and self._eagle3.enabled:
+        # v3 的 draft 训练不走这里：update_draft_deferred 在 update_actor 之后直接调
+        # train_draft_from_store -> eagle3_backward_step（deferred_training.py:415），
+        # 绕开整个 forward_backward_batch。训练步进到这里时 enable_draft_training=False，
+        # _postprocess 走 _eagle3_actor_only_step 没有 stash 任何 loss，drain 到空列表
+        # 直接返回 None。
+        if not forward_only and getattr(self, "_eagle3", None) is not None and self._eagle3.enabled:
             from verl.models.eagle3.engine_support import eagle3_backward_step
 
             draft_loss_val = eagle3_backward_step(self)
@@ -1212,13 +1211,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
         unwrapped_model = unwrap_model(model)
 
         # === EAGLE3 串行训练：把标志挂到模型实例上 ===
-        # eagle3_patch 的 _postprocess 路由需要这两个标志，但 Megatron 的
-        # forward 签名不会把它们透传下去（extra_block_kwargs 是 decoder 层的
+        # eagle3_patch 的 _postprocess 路由需要这个标志，但 Megatron 的
+        # forward 签名不会把它透传下去（extra_block_kwargs 是 decoder 层的
         # kwargs，不含这些自定义标志）。这里直接挂到 unwrapped model 上，
         # 由 _megatron_gptmodel_postprocess_eagle3 从 self 读取。
-        unwrapped_model._eagle3_train_draft_only = tu.get_non_tensor_data(
-            batch, key="train_draft_only", default=False
-        )
         unwrapped_model._eagle3_enable_draft_training = tu.get_non_tensor_data(
             batch, key="enable_draft_training", default=True
         )
@@ -1370,7 +1366,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
             # TODO(baiyan): How to support hybrid context parallel with dp_group,
             # now the dp_group is not used, so just leave it as is, but what if we need to use it?
 
-            # 注意（EAGLE3 串行）：这里**不要**为 train_draft_only 特判去聚合 draft loss。
+            # 注意（EAGLE3）：这里**不要**特判去聚合 draft loss。
             # Draft 的 backward + optimizer.step() 由 forward_backward_batch 末尾的
             # eagle3_backward_step() 统一完成（见本文件 ~L892），它通过 drain_draft_losses()
             # 取走并清空 _eagle3_draft_losses。若在这里（每个 micro-batch 的 loss_func 内）
