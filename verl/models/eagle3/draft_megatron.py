@@ -14,8 +14,8 @@
 
 """Megatron-native EAGLE3 draft model with TP support.
 
-Ported from /home/t00972278/lilac/verl/verl/workers/eagle/draft_model.py
-and adapted to current verl EAGLE3 architecture.
+Ported from the lilac verl fork's workers/eagle/draft_model.py and adapted to the
+current verl EAGLE3 architecture.
 
 Key differences from the removed nn.Module draft (draft_mcore.py):
   - Base: MegatronModule (supports TP) instead of nn.Module

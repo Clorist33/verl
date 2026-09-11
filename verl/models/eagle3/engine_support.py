@@ -322,7 +322,8 @@ def _build_megatron_draft(policy_hf_config, eagle3_cfg, device, dtype=torch.bflo
 
     # ===============================================
     # 第六步:加载 HF 权重并 TP-shard
-    # 从你 DRAFT_PATH=/home/weight/Qwen3-a3B_eagle3 读 HF 格式的 safetensors 权重,做 QKV/gate-up fusion,按 TP 切片,灌进 Megatron 模块
+    # 从 eagle3.draft_model_path 读 HF 格式的 safetensors 权重，做 QKV/gate-up fusion，
+    # 按 TP 切片，灌进 Megatron 模块。
 
     # Step 6: load + TP-shard the HF draft ckpt (fuses q/k/v + gate/up, shards col/row).
     # embed_tokens is injected from the policy + frozen AFTER this (missing is expected).
