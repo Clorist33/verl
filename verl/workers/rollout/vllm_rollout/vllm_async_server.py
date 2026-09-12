@@ -256,16 +256,11 @@ class vLLMHttpServer:
         self._pd_prefill_engine_id = prefill_engine_id
 
     async def launch_server(self, master_address: str = None, master_port: int = None, dp_rpc_port: int = None):
-        print("\n" + "🔥" * 50)
-        print("🔥 LAUNCH-SERVER: vLLM launch_server() called!")
-        print(f"🔥 model_config type: {type(self.model_config)}")
-        print(f"🔥 hasattr(model_config, 'eagle3'): {hasattr(self.model_config, 'eagle3')}")
-        if hasattr(self.model_config, 'eagle3'):
-            print(f"🔥 model_config.eagle3: {self.model_config.eagle3}")
-            if self.model_config.eagle3 is not None:
-                print(f"🔥   eagle3.enable: {getattr(self.model_config.eagle3, 'enable', 'NO_ATTR')}")
-                print(f"🔥   eagle3.enable_rollout: {getattr(self.model_config.eagle3, 'enable_rollout', 'NO_ATTR')}")
-        print("🔥" * 50 + "\n")
+        _e3 = getattr(self.model_config, "eagle3", None)
+        logger.info(
+            "launch_server: eagle3 enable=%s enable_rollout=%s",
+            getattr(_e3, "enable", None), getattr(_e3, "enable_rollout", None),
+        )
 
         if self.node_rank != 0:
             assert master_address and master_port and dp_rpc_port, (
@@ -381,32 +376,13 @@ class vLLMHttpServer:
             logger.warning("  model_config does NOT have eagle3 attribute!")
         logger.warning("=" * 100)
 
-        # print("\n" + "⚡" * 50)
-        # print("⚡ BEFORE EAGLE3 CHECK")
-        # print(f"⚡ self.model_config.eagle3: {getattr(self.model_config, 'eagle3', 'NO_ATTR')}")
-        # if hasattr(self.model_config, 'eagle3') and self.model_config.eagle3 is not None:
-        #     print(f"⚡   enable: {getattr(self.model_config.eagle3, 'enable', 'NO_ATTR')}")
-        #     print(f"⚡   enable_rollout: {getattr(self.model_config.eagle3, 'enable_rollout', 'NO_ATTR')}")
-        # print("⚡" * 50 + "\n")
-
         if self.model_config.eagle3 is not None and self.model_config.eagle3.enable and self.model_config.eagle3.enable_rollout:
-            # print("\n" + "🚀" * 50)
-            # print("🚀 EAGLE3 CHECK PASSED! Building speculative_config...")
-            # print("🚀" * 50 + "\n")
-            # print("~" * 100)
-            # print("EAGLE3-ROLLOUT-INIT: Building EAGLE3 speculative_config for vLLM")
-            # print("  draft_model_path: %s", self.model_config.eagle3.draft_model_path)
-            # print("  num_speculative_tokens: %d", self.model_config.eagle3.num_speculative_tokens)
-            # print("~" * 100)
             args["speculative_config"] = build_eagle3_speculative_config(
                 self.model_config.eagle3.draft_model_path,
                 self.model_config.eagle3.num_speculative_tokens,
                 args.get("speculative_config"),
             )
-            print("~" * 100)
-            print("EAGLE3-ROLLOUT-INIT: speculative_config built successfully")
-            print("  speculative_config: %s", args["speculative_config"])
-            print("~" * 100)
+            logger.info("eagle3 rollout: speculative_config=%s", args["speculative_config"])
 
         if self.config.data_parallel_size > 1:
             assert self.gpus_per_node % self.config.tensor_model_parallel_size == 0, (
@@ -620,15 +596,6 @@ class vLLMHttpServer:
         Args:
             kv_transfer_params: vLLM KV-transfer payload for PD requests.
         """
-        import logging
-        logger = logging.getLogger(__name__)
-
-        # print("\n" + "💥" * 50)
-        # print(f"💥 GENERATE: vLLM generate() called!")
-        # print(f"💥   request_id: {request_id}")
-        # print(f"💥   num_prompt_tokens: {len(prompt_ids)}")
-        # print(f"💥   model_config.eagle3: {getattr(self.model_config, 'eagle3', 'NO_ATTR')}")
-        # print("💥" * 50 + "\n")
         if self._disaggregation_role == "prefill" and self._pd_decode_peers and kv_transfer_params is None:
             return await self._pd_dispatch(
                 prompt_ids,
@@ -818,40 +785,11 @@ class vLLMHttpServer:
         #         extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
         #         extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
 
-        # rank0打印生成后的信息
-        if not dist.is_initialized() or dist.get_rank() == 0:
-            print("\n" + "✅" * 50)
-            print(f"✅ GENERATE-RETURN: vLLM generate() returning response!")
-            print(f"✅   request_id: {request_id}")
-            print(f"✅   num_generated_tokens: {len(token_ids)}")
-            print(f"✅   stop_reason: {stop_reason}")
-            if self.model_config.eagle3 is not None and self.model_config.eagle3.enable and self.model_config.eagle3.enable_rollout:
-                # vLLM V1's per-request final_res.metrics (RequestStateStats) has NO
-                # spec-decode fields. The real counts are accumulated globally by the
-                # SpecDecodeStatLogger into the process-local _ACCUM (see
-                # spec_decode_metrics.py). Peek at it here WITHOUT resetting (read-only
-                # snapshot) so pop_spec_decode_metrics() still sees the full counts.
-                from verl.workers.rollout.vllm_rollout import spec_decode_metrics as _sdm
-
-                with _sdm._LOCK:
-                    _snap = dict(_sdm._ACCUM)
-                _draft = _snap.get("num_draft_tokens", 0)
-                _accepted = _snap.get("num_accepted_tokens", 0)
-                _drafts = _snap.get("num_drafts", 0)
-                if _draft > 0:
-                    _rate = _accepted / _draft
-                    _mean_len = 1.0 + (_accepted / _drafts if _drafts > 0 else 0.0)
-                    print(f"✅   EAGLE3 num_drafts (cumulative): {_drafts}")
-                    print(f"✅   EAGLE3 num_draft_tokens (cumulative): {_draft}")
-                    print(f"✅   EAGLE3 num_accepted_tokens (cumulative): {_accepted}")
-                    print(f"✅   EAGLE3 acceptance_rate: {_rate:.4f}")
-                    print(f"✅   EAGLE3 mean_acceptance_length: {_mean_len:.4f}")
-                else:
-                    print("✅   EAGLE3 spec-decode accumulator empty so far (no drafts observed yet)")
-            print("✅" * 50 + "\n")
-
-        # FORCE-STOP: 生成一个 response 后停止训练
-        # raise RuntimeError("FORCE-STOP: Generated one response, stopping training for debug!")
+        # 这里原本每个请求都打一屏 EAGLE3 累计接受率。数字本身没丢：全局累加器由
+        # SpecDecodeStatLogger 维护，经 pop_spec_decode_metrics ->
+        # LLMServerManager.collect_spec_decode_metrics -> compute_spec_decode_metrics
+        # 汇总成 rollout/spec_accept_rate 与 rollout/spec_accept_length 两个指标，
+        # 每步随 metrics 一起上报，比 per-request 打印可读得多。
 
         return TokenOutput(
             token_ids=token_ids,
@@ -1215,18 +1153,13 @@ class vLLMHttpServer:
             # See: https://github.com/vllm-project/vllm/pull/43001/
             engine_kwargs.setdefault("mm_processor_cache_gb", 0)
 
-        # Force enable metrics collection for EAGLE3 spec_decode_stats
-        print("\n" + "🔧" * 50)
-        print("🔧 _preprocess_engine_kwargs: Forcing disable_log_stats=False for metrics collection")
-        print(f"🔧   Before: disable_log_stats = {engine_kwargs.get('disable_log_stats', 'NOT_SET')}")
-        print("🔧" * 50 + "\n")
-
+        # EAGLE3 的 spec_decode_stats 依赖 vLLM 的 stat logger，必须强制打开
+        # （disable_log_stats=True 会让 SpecDecodeStatLogger 收不到任何数据）。
+        logger.info(
+            "forcing disable_log_stats=False for EAGLE3 spec-decode metrics (was %s)",
+            engine_kwargs.get("disable_log_stats", "NOT_SET"),
+        )
         engine_kwargs["disable_log_stats"] = False
-
-        print("\n" + "✅" * 50)
-        print("✅ _preprocess_engine_kwargs: Metrics collection enabled")
-        print(f"✅   After: disable_log_stats = {engine_kwargs['disable_log_stats']}")
-        print("✅" * 50 + "\n")
 
     def _get_override_generation_config(self) -> dict:
         """Return the override_generation_config dict."""
