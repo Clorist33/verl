@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # EAGLE3 | Qwen3-8B | 串行训练 V3（SpeCo 式搭车采集 + 延后训练）| Megatron | Ascend NPU
 # ===========================================================================
-# 本脚本是 run_qwen3_eagle3_megatron_Qwen3-8B_serial-training.sh 的 V3 版，
-# 对应分支 feature/eagle3-serial-training 的 v3 实现（commit >= 9196101d）。
+# 串行训练的 V3 实现。早期 V1/V2（Actor 步 / Draft 步交替）的启动脚本已删除，
+# 下面保留两者的语义差异说明，因为配置口径变了。
 #
 # ---- V3 与 V1/V2 的语义差异（重要，配置口径变了）----
 #   V1/V2：Actor 步 / Draft 步交替，周期 k+1；Draft 步独立采一个 rollout batch
