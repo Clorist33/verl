@@ -7,21 +7,16 @@
 # ---- 与 serial-training-v3 的差异 ----
 #   ① DRAFT_ENABLE_TRAIN=False      -> Megatron 侧不构建 draft，不采集 hidden
 #   ② EAGLE3_ENABLE_ROLLOUT=False   -> vLLM 不带 speculative_config，普通自回归解码
-#   ③ ENABLE_SERIAL_TRAINING=False  -> 走 _step_once_parallel（原版 PPO 主干）
-#   ④ 删掉全部 draft 专有参数（LR / 采集配额 / 内循环 / scheduler），留着只会误导
+#   ③ 删掉全部 draft 专有参数（LR / 采集配额 / 内循环 / scheduler），留着只会误导
 #   其余（模型、数据、batch、并行度、actor_lr、采样参数）与 v3 逐项一致，
 #   这样两边的差异只有 EAGLE3 本身。
 #
-# ---- 三个开关为什么这么设 ----
+# ---- 两个开关为什么这么设 ----
 #   Eagle3Config.enable 是从两个子开关**自动推导**的（workers/config/model.py:134）：
 #       if self.enable_train or self.enable_rollout: self.enable = True
 #   所以 enable_train=False + enable_rollout=False 会让 enable 自动为 False，
 #   整条 eagle3 链路（draft 构建 / hidden capture / vLLM spec config）都不建立。
 #   不需要、也没有单独的 eagle3.enable=False 可传。
-#
-#   ENABLE_SERIAL_TRAINING=False 严格说是冗余的 —— _is_serial_training_enabled
-#   （trainer_base.py:665）已经会因 enable_train=False 回落到并行主干。这里显式
-#   设 False 是为了让配置自解释，别人读脚本时不必去追那个回落逻辑。
 #
 # ---- 本基线用来回答什么 ----
 #   EAGLE3 的净收益 = v3 的吞吐/接受率 − 本基线的吞吐
@@ -84,8 +79,6 @@ NPUS_PER_NODE=${NPUS_PER_NODE:-16}
 # 两个子开关都为 False -> Eagle3Config.enable 自动推导为 False
 DRAFT_ENABLE_TRAIN=${DRAFT_ENABLE_TRAIN:-False}
 EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-False}
-# 冗余但自解释：enable_train=False 时 trainer 已会回落到并行主干
-ENABLE_SERIAL_TRAINING=${ENABLE_SERIAL_TRAINING:-False}
 
 # ===== 训练步数 =====
 # 与 v3 保持同一口径：v3 下 total == actor，这里没有 draft 步，两者天然相同。
@@ -148,7 +141,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
     echo "git_branch  : $(git -C /home/t00972278/verl branch --show-current)"
     echo "git_commit  : $(git -C /home/t00972278/verl rev-parse --short HEAD)"
     echo "policy      : ${POLICY_PATH}"
-    echo "eagle3      : enable_train=${DRAFT_ENABLE_TRAIN} enable_rollout=${EAGLE3_ENABLE_ROLLOUT} serial=${ENABLE_SERIAL_TRAINING}  (全关)"
+    echo "eagle3      : enable_train=${DRAFT_ENABLE_TRAIN} enable_rollout=${EAGLE3_ENABLE_ROLLOUT}  (全关)"
     echo "batch       : train_bsz=${train_prompt_bsz} mini=${train_prompt_mini_bsz} actor_micro=${ACTOR_PPO_MICRO_BATCH_SIZE_PER_GPU}"
     echo "seq         : prompt<=${max_prompt_length} response<=${max_response_length}"
     echo "rollout     : n=${n_resp_per_prompt} gen_tp=${gen_tp}  (无投机解码)"
@@ -194,7 +187,6 @@ ALGORITHM=(
     algorithm.adv_estimator=grpo
     algorithm.use_kl_in_reward=False
     algorithm.kl_ctrl.kl_coef=0.0
-    +algorithm.eagle3.enable_serial_training=${ENABLE_SERIAL_TRAINING}
 )
 
 # draft_* 的 ++ 覆盖全部去掉（v3 里那批 draft_steps_per_trigger /

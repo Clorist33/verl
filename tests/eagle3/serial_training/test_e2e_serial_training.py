@@ -37,7 +37,7 @@ def test_1_config_validation():
         config = OmegaConf.create({
             'algorithm': {
                 'eagle3': {
-                    'enable_serial_training': True,
+                    'enable_train': True,
                     'actor_steps_per_draft_step': 5,
                 }
             },
@@ -69,7 +69,7 @@ def test_1_config_validation():
         config = OmegaConf.create({
             'algorithm': {
                 'eagle3': {
-                    'enable_serial_training': True,
+                    'enable_train': True,
                     'actor_steps_per_draft_step': 5,
                 }
             },
@@ -99,7 +99,7 @@ def test_1_config_validation():
         config = OmegaConf.create({
             'algorithm': {
                 'eagle3': {
-                    'enable_serial_training': True,
+                    'enable_train': True,
                     'actor_steps_per_draft_step': 5,
                 }
             },
@@ -148,7 +148,7 @@ def test_2_initialization():
     config = OmegaConf.create({
         'algorithm': {
             'eagle3': {
-                'enable_serial_training': True,
+                'enable_train': True,
                 'actor_steps_per_draft_step': 5,
             }
         },
@@ -191,7 +191,7 @@ def test_2_initialization():
         config = OmegaConf.create({
             'algorithm': {
                 'eagle3': {
-                    'enable_serial_training': True,
+                    'enable_train': True,
                     'actor_steps_per_draft_step': k,
                 }
             },
@@ -410,7 +410,7 @@ def test_7_end_to_end_simulation():
     config = OmegaConf.create({
         'algorithm': {
             'eagle3': {
-                'enable_serial_training': True,
+                'enable_train': True,
                 'actor_steps_per_draft_step': 5,
             }
         },

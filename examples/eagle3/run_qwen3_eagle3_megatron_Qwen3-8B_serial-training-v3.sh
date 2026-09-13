@@ -80,11 +80,9 @@ EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-True}   # rollout 侧投机解码
 TTT_LENGTH=${TTT_LENGTH:-1}
 
 # ===== V3 串行训练调度 =====
-# ENABLE_SERIAL_TRAINING : True = v3 搭车模式；False = 并行模式（draft 每 micro-batch 同步训）
 # ACTOR_TRAINING_STEPS   : 总训练步数（v3: total == actor；每步都是完整 Actor 步）
 # ACTOR_STEPS_PER_DRAFT_STEP (k) : 每 k 步搭车训一次 draft（周期是 k，不是 v1/v2 的 k+1）。
 #   不整除只是最后一个不完整周期少训一次 draft，校验只警告不拦截（P0-1）。
-ENABLE_SERIAL_TRAINING=${ENABLE_SERIAL_TRAINING:-True}
 ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}       # 首轮验证默认 30 步（k=5 -> 6 次 draft 训练）
 # [扩数据量 20260908] k: 2 → 1，每步都训 draft
 #   除了把总训练量翻倍，k=1 还让 teacher 更新鲜：k=2 时 draft 拟合的是 2 步前
@@ -251,7 +249,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
     echo "git_commit  : $(git -C /home/t00972278/verl rev-parse --short HEAD)"
     echo "policy      : ${POLICY_PATH}"
     echo "draft       : ${DRAFT_PATH}"
-    echo "serial      : enable=${ENABLE_SERIAL_TRAINING} actor_steps=${ACTOR_TRAINING_STEPS} k=${ACTOR_STEPS_PER_DRAFT_STEP}"
+    echo "serial      : actor_steps=${ACTOR_TRAINING_STEPS} k=${ACTOR_STEPS_PER_DRAFT_STEP}"
     echo "collect     : max_samples/rank=${DRAFT_COLLECT_MAX_SAMPLES} max_tokens/rank=${DRAFT_COLLECT_MAX_TOKENS} window=${DRAFT_COLLECT_WINDOW_ROWS}(+1) mode=${DRAFT_COLLECT_WINDOW_MODE} rate=${DRAFT_COLLECT_SAMPLE_RATE} 长度门=$((DRAFT_COLLECT_WINDOW_ROWS + 1))"
     echo "draft       : tp=${DRAFT_TP} lr=${DRAFT_LR} deferred_chunk=${DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU} ttt=${TTT_LENGTH}"
     echo "draft_inner : steps_per_trigger=${DRAFT_STEPS_PER_TRIGGER} batch_per_gpu=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU} (总 draft step = ${ACTOR_TRAINING_STEPS}/${ACTOR_STEPS_PER_DRAFT_STEP} x ${DRAFT_STEPS_PER_TRIGGER})"
@@ -320,7 +318,6 @@ ALGORITHM=(
     algorithm.use_kl_in_reward=False
     algorithm.kl_ctrl.kl_coef=0.0
     # ===== EAGLE3 串行训练 V3 =====
-    +algorithm.eagle3.enable_serial_training=${ENABLE_SERIAL_TRAINING}
     +algorithm.eagle3.actor_steps_per_draft_step=${ACTOR_STEPS_PER_DRAFT_STEP}
 )
 

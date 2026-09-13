@@ -100,8 +100,6 @@ NPUS_PER_NODE=${NPUS_PER_NODE:-16}
 # （model.py:134-135），所以推理链路会正常建立。
 DRAFT_ENABLE_TRAIN=${DRAFT_ENABLE_TRAIN:-False}
 EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-True}
-# 冗余但自解释：enable_train=False 时 _is_serial_training_enabled 已会回落到并行主干
-ENABLE_SERIAL_TRAINING=${ENABLE_SERIAL_TRAINING:-False}
 
 # 投机解码的 token 数。enable_rollout=True 时必须 > 0（model.py:144 有校验）。
 # 与 serial-v3 保持一致，否则 v2/v3 的接受率不可比（接受率上限是 num_spec_tokens）。
@@ -168,7 +166,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
     echo "git_commit  : $(git -C /home/t00972278/verl rev-parse --short HEAD)"
     echo "policy      : ${POLICY_PATH}"
     echo "draft       : ${DRAFT_PATH}  (磁盘原版，全程不变)"
-    echo "eagle3      : enable_train=${DRAFT_ENABLE_TRAIN} enable_rollout=${EAGLE3_ENABLE_ROLLOUT} serial=${ENABLE_SERIAL_TRAINING}"
+    echo "eagle3      : enable_train=${DRAFT_ENABLE_TRAIN} enable_rollout=${EAGLE3_ENABLE_ROLLOUT}"
     echo "spec        : num_spec_tokens=${NUM_SPEC_TOKENS}  (接受长度上限 = ${NUM_SPEC_TOKENS}+1)"
     echo "batch       : train_bsz=${train_prompt_bsz} mini=${train_prompt_mini_bsz} actor_micro=${ACTOR_PPO_MICRO_BATCH_SIZE_PER_GPU}"
     echo "seq         : prompt<=${max_prompt_length} response<=${max_response_length}"
@@ -217,7 +215,6 @@ ALGORITHM=(
     algorithm.adv_estimator=grpo
     algorithm.use_kl_in_reward=False
     algorithm.kl_ctrl.kl_coef=0.0
-    +algorithm.eagle3.enable_serial_training=${ENABLE_SERIAL_TRAINING}
 )
 
 ACTOR=(
@@ -299,7 +296,7 @@ ROLLOUT=(
 )
 
 # 没有 +trainer.actor_training_steps：那是 v3 串行调度用的，
-# ENABLE_SERIAL_TRAINING=False 时 _initialize_serial_training_config 不执行。
+# enable_train=False 时 _initialize_serial_training_config 不执行。
 TRAINER=(
     trainer.logger="${TRAINER_LOGGER}"
     trainer.project_name="${project_name}"

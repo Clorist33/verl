@@ -42,10 +42,10 @@ def _validate_eagle3_serial_training_config(config: DictConfig) -> None:
     Raises:
         ValueError: 缺少 actor_training_steps 或 k < 1 时抛出
     """
-    # 检查是否启用串行训练
+    # 检查是否启用 draft 训练
     eagle3_config = config.algorithm.get('eagle3', {})
-    if not eagle3_config.get('enable_serial_training', False):
-        return  # 未启用串行训练，跳过验证
+    if not eagle3_config.get('enable_train', False):
+        return  # draft 不训练，跳过验证
 
     # 1. 获取配置参数
     actor_training_steps = config.trainer.get('actor_training_steps', None)
@@ -54,13 +54,13 @@ def _validate_eagle3_serial_training_config(config: DictConfig) -> None:
     # 2. 验证：必须设置 actor_training_steps
     if actor_training_steps is None:
         raise ValueError(
-            "[Serial Training] 串行训练模式必须设置 'actor_training_steps' 参数。\n"
+            "[Serial Training] draft 训练模式必须设置 'actor_training_steps' 参数。\n"
             "示例配置：\n"
             "trainer:\n"
             "  actor_training_steps: 100  # 总训练步数（v3 下每步都是 Actor 步）\n"
             "algorithm:\n"
             "  eagle3:\n"
-            "    enable_serial_training: true\n"
+            "    enable_train: true\n"
             "    actor_steps_per_draft_step: 5  # k=5，每 5 步额外训一次 draft"
         )
 
