@@ -27,8 +27,6 @@ gradient must not flow into the policy backbone. The stashed ``L_draft`` is
 backward-ed separately by the engine with the draft's own optimizer (the draft
 graph is rooted at the detached aux hidden, so it is independent of the policy
 graph and survives the policy backward).
-
-First version: PP=1 (draft on the post_process rank, all aux hidden local).
 """
 
 import logging
@@ -142,9 +140,8 @@ def patch_eagle3_postprocess(
     # 换的效果：原本 policy 前向结束后调 self._postprocess(hidden_states, ...) 只算 policy logits;打完补丁后,_postprocess 指向 _megatron_gptmodel_postprocess_eagle3(:156),每次 policy 前向都会顺带跑 draft 前向 + 算 loss 并暂存。
     m._postprocess = _megatron_gptmodel_postprocess_eagle3.__get__(m, m.__class__)
 
-    # 绑定串行训练相关的三个方法到模型实例
+    # 绑定 _postprocess 路由的两个分支方法到模型实例
     m._eagle3_collect_features_step = _eagle3_collect_features_step.__get__(m, m.__class__)
-    m._eagle3_parallel_training = _eagle3_parallel_training.__get__(m, m.__class__)
     m._eagle3_actor_only_step = _eagle3_actor_only_step.__get__(m, m.__class__)
 
     logger.warning("-" * 50)
@@ -162,7 +159,7 @@ def unpatch_eagle3_postprocess(model: torch.nn.Module):
         del m._postprocess_backup_eagle3
     for attr in ("_eagle3_draft", "_eagle3_capture", "_eagle3_ttt_length",
                  "_eagle3_gamma", "_eagle3_temperature", "_eagle3_draft_losses",
-                 "_eagle3_parallel_training", "_eagle3_actor_only_step",
+                 "_eagle3_actor_only_step",
                  "_eagle3_collect_features_step", "_eagle3_collect_only", "_eagle3_feature_store",
                  "_eagle3_collect_config"):
         if hasattr(m, attr):
@@ -282,16 +279,91 @@ def _megatron_gptmodel_postprocess_eagle3(
         return self._eagle3_actor_only_step(
             hidden_states, runtime_gather_output
         )
-    else:
-        # === 并行模式：原有逻辑（完全不变）===
-        return self._eagle3_parallel_training(
-            hidden_states, input_ids, position_ids, labels, rotary_pos_emb,
-            rotary_pos_cos, rotary_pos_sin, mtp_in_postprocess, loss_mask,
-            decoder_input, attention_mask, padding_mask, inference_params,
-            packed_seq_params, sequence_len_offset, runtime_gather_output,
-            extra_block_kwargs, inference_context, output_processor,
-            output_processor_context, is_spec_decode
+    # === 并行模式（默认）：policy + draft 同步训练 ===
+    # 原版逻辑，算 policy logits，返回给上层做 policy loss。完全不动，保证 policy 训练不受影响。
+    output_weight = None
+    if self.share_embeddings_and_output_weights:
+        output_weight = self.shared_embedding_or_output_weight()
+
+    if not self.post_process:
+        # non-final PP stage: nothing to do for the draft here (PP=1 first version)
+        return hidden_states
+
+    # ---- policy logits (unchanged; policy return path keeps caller's gather) ----
+    logits, _ = self.output_layer(hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output)
+    logits = logits.transpose(0, 1).contiguous()  # [s b h] -> [b s h]
+
+    # ---- draft path (training only, when we have labels/loss_mask) ----
+    # _eagle3_draft is a single-element list (see patch_eagle3_postprocess) to keep
+    # it out of the policy submodule registry; unwrap it here.
+    _draft_holder = getattr(self, "_eagle3_draft", None)
+    draft = _draft_holder[0] if _draft_holder else None
+    capture = getattr(self, "_eagle3_capture", None)
+    # Diagnostic: log the gate state once per forward-mode (train vs eval) so we can
+    # tell whether the TRAINING forward opens the gate. The old one-shot burned during
+    # the eval log_prob forward, hiding the training-forward state. Key by self.training.
+    _gate_seen = getattr(self, "_eagle3_gate_logged_modes", None)
+    if _gate_seen is None:
+        _gate_seen = set()
+        self._eagle3_gate_logged_modes = _gate_seen
+    if bool(self.training) not in _gate_seen:
+        _gate_seen.add(bool(self.training))
+        logger.warning(
+            "eagle3_patch: draft-gate check [training=%s] -> draft=%s capture=%s loss_mask=%s",
+            bool(self.training), draft is not None, capture is not None, loss_mask is not None,
         )
+    if draft is not None and capture is not None and self.training and loss_mask is not None:
+        try:
+            # draft 前向 + loss 计算 + 暂存：与串行路径共用 _eagle3_draft_forward_and_stash_loss，
+            # 唯一真源。本函数只负责"失败了也不能拖死 policy 训练"的异常策略。
+            _eagle3_draft_forward_and_stash_loss(
+                self,
+                hidden_states=hidden_states,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                loss_mask=loss_mask,
+                output_weight=output_weight,
+                logits=logits,
+            )
+        except _OOM_ERRORS as e:
+            # OOM 单独成支：这是最常见的 draft 失败原因，必须计数 + ERROR 级别可见。
+            # 仍然吞掉（并行模式的设计意图是 draft 挂了也不能拖死 policy 训练），
+            # 但绝不能像以前那样只打一条 WARNING 就算完 —— 2026-08-26 那次
+            # 82 次 OOM 全被 WARNING 淹没，导致"draft 根本没训练"整轮没被发现。
+            self._eagle3_draft_oom_count = getattr(self, "_eagle3_draft_oom_count", 0) + 1
+            self._eagle3_draft_fail_count = getattr(self, "_eagle3_draft_fail_count", 0) + 1
+            logger.error(
+                "eagle3_patch: draft 路径 OOM（本 rank 累计 %d 次，本 microbatch 的 draft loss 被丢弃）: %r",
+                self._eagle3_draft_oom_count,
+                e,
+            )
+            if self._eagle3_draft_oom_count in (1, 10, 100) or self._eagle3_draft_oom_count % 500 == 0:
+                logger.error(
+                    "eagle3_patch: draft OOM 已累计 %d 次。draft 正在被静默跳过、几乎没有真正训练。"
+                    "请检查 (1) 串行模式下 Actor 步是否漏关 draft（enable_draft_training 是否真的传到了 "
+                    "forward_step）(2) draft 的 micro_batch_size 是否过大。"
+                    "设 EAGLE3_STRICT_DRAFT=1 可让 draft 失败直接抛出以便定位。",
+                    self._eagle3_draft_oom_count,
+                )
+            _eagle3_empty_cache()
+            if _eagle3_strict_draft():
+                raise
+        except Exception as e:
+            # 非 OOM 失败（形状不匹配、d2t/t2d 越界等）几乎都是真 bug，不该被降级成 WARNING。
+            self._eagle3_draft_fail_count = getattr(self, "_eagle3_draft_fail_count", 0) + 1
+            logger.error(
+                "eagle3_patch: draft 路径抛异常（本 rank 累计 %d 次，本 microbatch 的 draft loss 被丢弃）: %r",
+                self._eagle3_draft_fail_count,
+                e,
+            )
+            if _eagle3_strict_draft():
+                raise
+        finally:
+            # free captured tensors for the next microbatch (hooks stay registered)
+            if capture is not None:
+                capture.clear()
+
+    return logits
 
 
 def _eagle3_actor_only_step(self, hidden_states, runtime_gather_output):
@@ -588,118 +660,3 @@ def _eagle3_collect_features_step(
     return logits
 
 
-def _eagle3_parallel_training(
-    self,
-    hidden_states,
-    input_ids,
-    position_ids,
-    labels,
-    rotary_pos_emb,
-    rotary_pos_cos,
-    rotary_pos_sin,
-    mtp_in_postprocess,
-    loss_mask,
-    decoder_input,
-    attention_mask,
-    padding_mask,
-    inference_params,
-    packed_seq_params,
-    sequence_len_offset,
-    runtime_gather_output,
-    extra_block_kwargs,
-    inference_context,
-    output_processor,
-    output_processor_context,
-    is_spec_decode,
-):
-    """并行模式：原有的 EAGLE3 postprocess 逻辑（完全不改动，只是重命名）
-
-    【原有逻辑封装】这是原有 _megatron_gptmodel_postprocess_eagle3 方法的完整复制。
-    所有逻辑完全不变，只是移动到这个独立方法中。
-
-    关闭串行开关后，执行路径会进入此方法，代码 100% 是原有逻辑。
-    """
-    output_weight = None       # ===============================   原版逻辑，算 policy logits,返回给上层做 policy loss。完全不动,保证 policy 训练不受影响。
-    if self.share_embeddings_and_output_weights:
-        output_weight = self.shared_embedding_or_output_weight()
-
-    if not self.post_process:
-        # non-final PP stage: nothing to do for the draft here (PP=1 first version)
-        return hidden_states            
-
-    # ---- policy logits (unchanged; policy return path keeps caller's gather) ----
-    logits, _ = self.output_layer(hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output)
-    logits = logits.transpose(0, 1).contiguous()  # [s b h] -> [b s h]      # ===============================
-
-    # ---- draft path (training only, when we have labels/loss_mask) ----                #=============================================  验证 draft 四重门禁
-    # _eagle3_draft is a single-element list (see patch_eagle3_postprocess) to keep
-    # it out of the policy submodule registry; unwrap it here.
-    _draft_holder = getattr(self, "_eagle3_draft", None)
-    draft = _draft_holder[0] if _draft_holder else None
-    capture = getattr(self, "_eagle3_capture", None)
-    # Diagnostic: log the gate state once per forward-mode (train vs eval) so we can
-    # tell whether the TRAINING forward opens the gate. The old one-shot burned during
-    # the eval log_prob forward, hiding the training-forward state. Key by self.training.
-    _gate_seen = getattr(self, "_eagle3_gate_logged_modes", None)
-    if _gate_seen is None:
-        _gate_seen = set()
-        self._eagle3_gate_logged_modes = _gate_seen
-    if bool(self.training) not in _gate_seen:
-        _gate_seen.add(bool(self.training))
-        logger.warning(
-            "eagle3_patch: draft-gate check [training=%s] -> draft=%s capture=%s loss_mask=%s",
-            bool(self.training), draft is not None, capture is not None, loss_mask is not None,
-        )
-    if draft is not None and capture is not None and self.training and loss_mask is not None:     #=============================================
-        try:
-            # draft 前向 + loss 计算 + 暂存：与串行路径共用 _eagle3_draft_forward_and_stash_loss，
-            # 唯一真源。本函数只负责"失败了也不能拖死 policy 训练"的异常策略。
-            _eagle3_draft_forward_and_stash_loss(
-                self,
-                hidden_states=hidden_states,
-                input_ids=input_ids,
-                position_ids=position_ids,
-                loss_mask=loss_mask,
-                output_weight=output_weight,
-                logits=logits,
-            )
-        except _OOM_ERRORS as e:
-            # OOM 单独成支：这是最常见的 draft 失败原因，必须计数 + ERROR 级别可见。
-            # 仍然吞掉（并行模式的设计意图是 draft 挂了也不能拖死 policy 训练），
-            # 但绝不能像以前那样只打一条 WARNING 就算完 —— 2026-08-26 那次
-            # 82 次 OOM 全被 WARNING 淹没，导致"draft 根本没训练"整轮没被发现。
-            self._eagle3_draft_oom_count = getattr(self, "_eagle3_draft_oom_count", 0) + 1
-            self._eagle3_draft_fail_count = getattr(self, "_eagle3_draft_fail_count", 0) + 1
-            logger.error(
-                "eagle3_patch: draft 路径 OOM（本 rank 累计 %d 次，本 microbatch 的 draft loss 被丢弃）: %r",
-                self._eagle3_draft_oom_count,
-                e,
-            )
-            if self._eagle3_draft_oom_count in (1, 10, 100) or self._eagle3_draft_oom_count % 500 == 0:
-                logger.error(
-                    "eagle3_patch: draft OOM 已累计 %d 次。draft 正在被静默跳过、几乎没有真正训练。"
-                    "请检查 (1) 串行模式下 Actor 步是否漏关 draft（enable_draft_training 是否真的传到了 "
-                    "forward_step）(2) draft 的 micro_batch_size 是否过大。"
-                    "设 EAGLE3_STRICT_DRAFT=1 可让 draft 失败直接抛出以便定位。",
-                    self._eagle3_draft_oom_count,
-                )
-            _eagle3_empty_cache()
-            if _eagle3_strict_draft():
-                raise
-        except Exception as e:  # keep policy training alive if draft path fails                                                        #============================================= 异常兜底 + 清 capture
-            # 非 OOM 失败（形状不匹配、d2t/t2d 越界等）几乎都是真 bug，不该被降级成 WARNING。
-            self._eagle3_draft_fail_count = getattr(self, "_eagle3_draft_fail_count", 0) + 1
-            logger.error(
-                "eagle3_patch: draft 路径失败（非 OOM，本 rank 累计 %d 次失败）: %r",
-                self._eagle3_draft_fail_count,
-                e,
-                exc_info=True,  # 打完整 traceback：非 OOM 异常没有栈根本无法定位
-            )
-            if _eagle3_strict_draft():
-                raise
-        finally:
-            # free captured tensors for the next microbatch (hooks stay registered)
-            if capture is not None:
-                capture.clear()                                                                                                         #=============================================
-
-    return logits             #返回 policy logits，算的 policy logits 给上层,draft loss 已暂存、走独立通道。

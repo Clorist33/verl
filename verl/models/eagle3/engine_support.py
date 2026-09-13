@@ -11,14 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""EAGLE3 engine-side wiring helpers (Megatron, P2a: PP=1 / TP=1).
+"""EAGLE3 engine-side wiring helpers (Megatron).
 
 Keeps the ``megatron/transformer_impl.py`` diff small: the engine calls
 ``setup_eagle3_training`` in ``initialize`` and ``eagle3_backward_step`` right
 after the policy forward/backward. All EAGLE3-specific building lives here.
 
-The draft is a plain replicated ``nn.Module`` (no Megatron TP) wrapped in DDP
-for data parallelism, with its own optimizer -- independent of the policy.
+The draft's TransformerBlock is TP-sharded to match the policy (configurable via
+``draft_tensor_parallel_size``), wrapped in DDP for data parallelism, with its
+own optimizer -- independent of the policy.
 """
 
 import logging

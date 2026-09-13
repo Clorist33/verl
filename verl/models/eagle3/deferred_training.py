@@ -13,11 +13,9 @@
 # limitations under the License.
 """Draft training that runs after the policy is done with the step.
 
-The point of stashing features during ``compute_log_prob`` is to be able to train
-the draft *here* -- after ``update_actor`` has returned and the policy's
-activations and gradients are gone. Draft cost then sits beside the policy peak
-instead of on top of it, which is what the old per-step alternation bought at the
-price of an entire extra rollout.
+Stashed features are collected during ``compute_log_prob`` (the policy forward) and
+consumed here -- after ``update_actor`` has returned and the policy's activations
+and gradients are freed. Draft cost sits beside the policy peak instead of on top.
 
 Relation to the in-forward path: ``eagle3_patch._eagle3_draft_forward_and_stash_loss``
 stays exactly as it is and keeps serving parallel mode. It reads a live capture and
