@@ -404,9 +404,10 @@ class PPOTrainer(ABC):
         """
         self.agent_loop_manager = agent_loop_manager
 
-        # === 初始化串行训练配置（如果启用）===
-        if self._is_serial_training_enabled():
-            self._initialize_serial_training_config()
+        # === 初始化训练配置和计数器（无条件，draft 关闭时使用默认值）===
+        eagle3_config = self.config.algorithm.get('eagle3', {})
+        self.eagle3_enabled = eagle3_config.get('enable_train', False)
+        self._initialize_serial_training_config()
 
         # initialize SkipManager for V1 rollout skip support
         SkipManager.init(self.config)
@@ -540,17 +541,15 @@ class PPOTrainer(ABC):
                     self.config.trainer.logger, dapo_filtered_reward_counts, self.global_steps
                 )
 
-            # === 更新进度条，显示当前步数和训练类型 ===
-            if hasattr(self, '_current_training_type'):
-                # 串行训练模式：显示 global_steps 和 actor_steps/draft_steps
+            # === 更新进度条 ===
+            if self.eagle3_enabled:
                 progress_desc = (
                     f"Global {self.global_steps}/{self.total_training_steps} "
                     f"[Actor {self.actor_steps}/{self.actor_training_steps}]"
                 )
-                if self._current_training_type == "Actor+Draft":
+                if self.draft_steps > 0:  # 有 draft 训练活动时才显示
                     progress_desc += f" [Draft {self.draft_steps}/{self.draft_training_steps}]"
             else:
-                # 并行训练模式：只显示步数
                 progress_desc = f"Step {self.global_steps}"
 
             progress_bar.set_description(progress_desc)
@@ -611,99 +610,35 @@ class PPOTrainer(ABC):
         metrics.update(metrics_aggregator.get_aggregated_metrics())
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
 
-    def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
-        """Run a single local update: sample one mini-batch and perform the full PPO pipeline once.
-
-        【路由方法】根据配置决定使用串行模式还是并行模式。
-        本方法不包含任何业务逻辑，只做路由判断。
-        """
-        # ========== 路由：串行 or 并行 ==========
-        if self._is_serial_training_enabled():
-            # 串行训练路径（新增）
-            return self._step_once_serial(metrics, timing_raw, sample_batch_size)
-        else:
-            # 并行训练路径（原有逻辑，封装后）
-            return self._step_once_parallel(metrics, timing_raw, sample_batch_size)
-
-    def _is_serial_training_enabled(self) -> bool:
-        """判断是否启用串行训练。
-
-        三个条件都要满足才走串行路径：
-
-        - ``trainer.rollout_only`` 为假：纯 rollout 模式不做任何训练（serial-v2 加的）；
-        - ``algorithm.eagle3.enable_serial_training``：选择串行而非并行模式；
-        - ``actor_rollout_ref.model.eagle3.enable_train``：draft 是否参与训练。
-
-        为什么后者也要看：``enable_train=False`` 时 draft 压根没被构建
-        （megatron/transformer_impl.py 的 initialize 里 ``if _e3 is not None and
-        _e3.enable_train`` 不成立 → ``engine._eagle3`` 恒为 None），于是串行路径里
-        那三处 draft 调用全部空转 —— 采集闸门 ``eagle3_collect_only`` 开着也抓不到
-        东西（hidden capture 的 hook 随 setup 一起没装）、``snapshot_draft_teacher``
-        和 ``update_draft_deferred`` 各自在 worker 侧 early-return。结果是白付两次
-        跨进程 RPC，并且每 k 步刷一条 "本步应训 draft，但 worker 没有返回指标" 的
-        警告 —— 那条话术假定"本该训练却失败了"，而实际是配置上就没开，排查时会
-        误导人往采集长度门的方向查。
-
-        所以这里回落到 ``_step_once_parallel``。注意它并不是"并行训 draft"的路径，
-        而是 verl 原有的 PPO 主干（整段不含任何 draft/eagle3 调用）；并行模式下
-        draft 是靠 policy 前向里的 hook 顺带训的，hook 同样由 setup 安装。因此
-        ``enable_train=False`` 下走这条分支，draft 一样不会训，只是更干净。
-
-        eagle3 参与推理不受影响：drafter 在 rollout 侧由
-        ``model.eagle3.enable_rollout`` 独立控制，与本判断无关。
-
-        三个调用点（初始化、路由、metrics）共用本方法，一起回落才自洽：
-        ``_initialize_serial_training_config`` 不执行 → ``actor_steps`` /
-        ``draft_steps`` 等属性不存在 → 串行专用 metrics 也必须同步跳过，否则
-        AttributeError。
-        """
-        # rollout_only 跳过全部训练更新，串行路径的 draft 调用同样无意义（serial-v2 c7c8bcfd）
-        if self.config.trainer.get("rollout_only", False):
-            return False
-
-        eagle3_config = self.config.algorithm.get('eagle3', {})
-        if not eagle3_config.get('enable_serial_training', False):
-            return False
-
-        model_eagle3 = self.config.actor_rollout_ref.model.get('eagle3', None)
-        enable_train = bool(model_eagle3 is not None and model_eagle3.get('enable_train', False))
-        if not enable_train:
-            logger.warning(
-                "[Serial Training] enable_serial_training=True 但 model.eagle3.enable_train=False："
-                "draft 不参与训练，回落到并行（原版 PPO）主干。eagle3 推理不受影响"
-                "（由 model.eagle3.enable_rollout 控制）。"
-            )
-        return enable_train
 
     def _initialize_serial_training_config(self):
-        """初始化串行训练配置（参数验证已在启动前的 validate_config 完成）
+        """初始化训练配置和计数器（draft 不训练时用默认值）"""
+        eagle3_config = self.config.algorithm.get('eagle3', {})
+        k = eagle3_config.get('actor_steps_per_draft_step', 5)
 
-        本方法只负责：
-        1. 读取已验证的配置参数
-        2. 存储到 self
-        3. 初始化步数计数器
-        4. 输出初始化日志
-        """
-        # 1. 获取配置参数（已在 validate_config 验证过，这里直接读取）
-        actor_training_steps = self.config.trainer.get('actor_training_steps')
-        k = self.config.algorithm.eagle3.get('actor_steps_per_draft_step', 5)
+        actor_training_steps = self.config.trainer.get('actor_training_steps', None)
+        if actor_training_steps is None:
+            # draft 不训练时：actor_training_steps = total_training_steps
+            actor_training_steps = self.total_training_steps
 
-        # 2. 计算推导参数
-        # v3：draft 不再占用独立的 global step，它搭 actor 步的车。所以
-        # total == actor，draft_training_steps 只是「draft 会被训练多少次」，
-        # 不是「多少个步」。v1/v2 的 total = actor + draft 在这里不再成立。
         draft_training_steps = actor_training_steps // k
         total_training_steps = actor_training_steps
 
-        # 3. 存储参数
         self.actor_training_steps = actor_training_steps
         self.draft_training_steps = draft_training_steps
         self.total_training_steps = total_training_steps
 
-        # 4. 初始化步数计数器
-        self.actor_steps = 0  # Actor 实际完成的训练步数
-        self.draft_steps = 0  # Draft 实际完成的训练步数
-        # self.global_steps 已在父类初始化
+        self.actor_steps = 0
+        self.draft_steps = 0
+
+        logger.info("=" * 60)
+        logger.info("[Training] Configuration initialized:")
+        logger.info(f"  actor_training_steps:       {self.actor_training_steps}")
+        logger.info(f"  actor_steps_per_draft_step: {k}")
+        logger.info(f"  draft_training_steps:       {self.draft_training_steps}")
+        logger.info(f"  total_training_steps:       {self.total_training_steps}")
+        logger.info("=" * 60)
+
 
         # 5. 日志输出
         # period = k + 1
@@ -719,8 +654,8 @@ class PPOTrainer(ABC):
         # logger.info(f"  num_cycles:                 {num_cycles} complete cycles")
         # logger.info("=" * 60)
 
-    def _step_once_parallel(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
-        """并行训练流程（原有逻辑）：Actor 和 Draft 同时训练"""
+    def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
+        """统一的训练流程：draft 训练时额外采集特征并延后训练"""
         # 1. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
@@ -733,25 +668,18 @@ class PPOTrainer(ABC):
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
             self.on_sample_end()
 
-        # Check if rollout_only mode is enabled
+        # 2. rollout_only early exit: skip all training, return dummy fields
         rollout_only = self.config.trainer.get("rollout_only", False)
-
         if rollout_only:
-            # Rollout-only mode: skip all training updates
             logger.info(f"[Rollout-Only Mode] Step {self.global_steps}: Skipping training updates, only performing rollout")
-            # Still compute basic metrics for monitoring
             if self.reward_loop_manager.reward_loop_worker_handles is None:
                 with marked_timer("reward", timing_raw, color="yellow"):
                     batch = self._compute_reward_colocate(batch, metrics=metrics)
 
             # Add dummy training fields to TransferQueue to avoid KeyError in metrics computation
-            # These are required by compute_data_metrics() but not computed in rollout_only mode
             import torch
-            # Read response_mask from TransferQueue to get the shape
             data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["response_mask"])
             response_mask = data["response_mask"]
-
-            # Create dummy advantages and returns with the same structure as response_mask (nested tensor)
             dummy_advantages = torch.nested.as_nested_tensor(
                 [torch.zeros(len(response_mask[i]), dtype=torch.float32, device=response_mask.device)
                  for i in range(len(batch))],
@@ -762,194 +690,91 @@ class PPOTrainer(ABC):
                  for i in range(len(batch))],
                 layout=torch.jagged,
             )
-
-            # Write dummy fields back to TransferQueue
             tq.kv_batch_put(
                 keys=batch.keys,
                 partition_id=batch.partition_id,
                 fields=tu.get_tensordict({"advantages": dummy_advantages, "returns": dummy_returns}),
             )
-
             return batch
 
-        # Normal training mode: perform full PPO pipeline
-        # 2. [OPTIONAL] compute reward score with colocated reward model
+        # 3. Decide if we should train draft this step (False when draft training disabled)
+        train_draft = False
+        if self.eagle3_enabled:
+            if not hasattr(self, '_serial_scheduler'):
+                eagle3_config = self.config.algorithm.get('eagle3', {})
+                k = eagle3_config.get('actor_steps_per_draft_step', 5)
+                self._serial_scheduler = SerialTrainingScheduler(k)
+                logger.info(f"[Serial Training] Initialized scheduler with k={k}")
+            train_draft = self._serial_scheduler.should_train_draft(self.global_steps)
+
+        # 4. Open collection gate when training draft (enables feature harvesting in _compute_old_log_prob)
+        if train_draft:
+            # extra_info will be rebuilt by _compute_old_log_prob's kv_batch_put (returns fresh meta
+            # with empty extra_info), so flags set here won't survive to _update_actor. Store on self
+            # and re-inject in _update_actor.
+            self._eagle3_serial_flags = {'enable_draft_training': False}
+            batch.extra_info.update(self._eagle3_serial_flags)
+            batch.extra_info["eagle3_collect_only"] = True
+            batch.extra_info["global_steps"] = self.global_steps
+            self._eagle3_collect_this_step = True
+            logger.debug(
+                f"[Serial Training] Step {self.global_steps}: actor step + draft (collect & train)"
+            )
+
+        # 5. PPO backbone: reward → balance → old_log_prob → ref → values → advantage → update_critic
         if self.reward_loop_manager.reward_loop_worker_handles is None:
             with marked_timer("reward", timing_raw, color="yellow"):
                 batch = self._compute_reward_colocate(batch, metrics=metrics)
 
-        # 3. balance batch across data parallel groups
         batch = self._balance_batch(batch, metrics=metrics)
 
-        # 4. compute old_log_prob
         with marked_timer("old_log_prob", timing_raw, color="blue"):
             batch = self._compute_old_log_prob(batch, metrics=metrics)
 
-        # 5. [OPTIONAL] compute ref_log_prob
         if self.use_reference_policy:
             with marked_timer("ref", timing_raw, color="olive"):
                 batch = self._compute_ref_log_prob(batch, metrics=metrics)
 
-        # 6. [OPTIONAL] compute critic values
         if self.use_critic:
             with marked_timer("values", timing_raw, color="cyan"):
                 batch = self._compute_values(batch, metrics=metrics)
 
-        # 7. compute advantage and return
         with marked_timer("adv", timing_raw, color="brown"):
             batch = self._compute_advantage(batch, metrics=metrics)
 
-        # 8. [OPTIONAL] update critic
         if self.use_critic:
             with marked_timer("update_critic", timing_raw, color="pink"):
                 batch = self._update_critic(batch, metrics=metrics)
 
-        # 9. update actor
+        # 6. Snapshot draft teacher weights BEFORE update_actor
+        # The hidden states we're training on were captured during compute_log_prob above, which ran
+        # BEFORE any mini-batch updates this step. The teacher is rebuilt as lm_head @ stashed_hidden,
+        # so the head must come from the same weights as the body. Snapshotting after update_actor
+        # composes a post-update head with a pre-update hidden -- a pairing that never existed as a
+        # model. SpeCo pins the same ordering (sync at :1891 ahead of update at :1895).
+        if train_draft:
+            with marked_timer("draft_teacher_snapshot", timing_raw, color="purple"):
+                self.actor_rollout_wg.snapshot_draft_teacher(batch)
+
+        # 7. update actor
         if self.config.trainer.critic_warmup <= self.global_steps:
             with marked_timer("update_actor", timing_raw, color="red"):
                 batch = self._update_actor(batch, metrics=metrics)
 
-        return batch
+        # 8. Increment actor step counter (always)
+        self.actor_steps += 1
 
-    def _step_once_serial(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
-        """串行训练流程：Actor 和 Draft 交替训练（新增方法）
-
-        【新增逻辑】与原有逻辑完全独立，不影响并行模式。
-        """
-        # 1. 初始化调度器（首次调用）
-        if not hasattr(self, '_serial_scheduler'):
-            eagle3_config = self.config.algorithm.get('eagle3', {})
-            k = eagle3_config.get('actor_steps_per_draft_step', 5)
-            self._serial_scheduler = SerialTrainingScheduler(k)
-            logger.info(f"[Serial Training] Initialized scheduler with k={k}")
-
-        # 2. 判断当前步骤类型
-        train_actor = self._serial_scheduler.should_train_actor(self.global_steps)  # 恒为true
-        train_draft = self._serial_scheduler.should_train_draft(self.global_steps)  # 第k步才是ture
-
-        # === 记录当前步骤类型（用于进度条显示）===
-        # v3 没有「Draft 步」了：每一步都是 Actor 步，第 k 步额外带上 draft。
-        # 旧的三分支里 "Draft"/"Unknown" 现在都不可达（should_train_actor 恒 True）。
-        self._current_training_type = "Actor+Draft" if train_draft else "Actor"
-
-        logger.debug(
-            f"[Serial Training] Step {self.global_steps}: train_actor={train_actor}, train_draft={train_draft}"
-        )
-
-        # 3. sample batch from replay buffer
-        with marked_timer("gen", timing_raw, color="red"):
-            self.on_sample_begin()
-            batch, off_policy_metrics = self.replay_buffer.sample(
-                global_steps=self.global_steps,
-                partition_id="train",
-                batch_size=sample_batch_size,
-            )
-            metrics.update(off_policy_metrics)
-            batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
-            self.on_sample_end()
-
-        # 4. [OPTIONAL] compute reward score with colocated reward model
-        if self.reward_loop_manager.reward_loop_worker_handles is None:
-            with marked_timer("reward", timing_raw, color="yellow"):
-                batch = self._compute_reward_colocate(batch, metrics=metrics)
-
-        # 5. balance batch across data parallel groups
-        batch = self._balance_batch(batch, metrics=metrics)
-
-        # ========== v3：只有一种步，draft 每 k 步搭一次车 ==========
-        # v1/v2 在这里分流成「Actor 步」和「Draft 步」，而 rollout 在 :790 早已跑完，
-        # 于是 Draft 步白白付掉一整次推理（实测占该步 89% 时间）。v3 取消分流：每步都是
-        # 完整的 Actor 步，draft 只是在需要的那些步上多做两件事 —— 在 old_log_prob 那次
-        # 前向里采特征，在 update_actor 之后用采到的特征训练。两件事都不需要额外前向。
-        if True:
-            # 注意：extra_info 会被 _compute_old_log_prob 内的 tq.kv_batch_put 整体重建
-            # （返回全新 KVBatchMeta，extra_info 为空），所以这里设的标志活不到
-            # _update_actor。必须同时存到 self 上，由 _update_actor 重新注入。
-            #
-            # draft 永远不在 policy 前向里训练（enable_draft_training 恒 False）：
-            # v3 的 draft 训练发生在 update_actor 之后的独立入口，靠
-            # eagle3_collect_only 采到的特征驱动。
-            self._eagle3_serial_flags = {'enable_draft_training': False}
-            batch.extra_info.update(self._eagle3_serial_flags)
-            batch.extra_info["eagle3_collect_only"] = train_draft         # draft训练数据采集总闸
-            batch.extra_info["global_steps"] = self.global_steps
-            self._eagle3_collect_this_step = train_draft
-
-            logger.debug(
-                f"[Serial Training] Step {self.global_steps}: actor step"
-                f"{' + draft (collect & train)' if train_draft else ''}"
-            )
-
-            # 6. compute old_log_prob  ★ 特征采集就藏在这次前向里
-            with marked_timer("old_log_prob", timing_raw, color="blue"):
-                batch = self._compute_old_log_prob(batch, metrics=metrics)   
-
-            # 7. [OPTIONAL] compute ref_log_prob
-            if self.use_reference_policy:
-                with marked_timer("ref", timing_raw, color="olive"):
-                    batch = self._compute_ref_log_prob(batch, metrics=metrics)
-
-            # 8. [OPTIONAL] compute critic values
-            if self.use_critic:
-                with marked_timer("values", timing_raw, color="cyan"):
-                    batch = self._compute_values(batch, metrics=metrics)
-
-            # 9. compute advantage and return
-            with marked_timer("adv", timing_raw, color="brown"):
-                batch = self._compute_advantage(batch, metrics=metrics)
-
-            # 10. [OPTIONAL] update critic
-            if self.use_critic:
-                with marked_timer("update_critic", timing_raw, color="pink"):
-                    batch = self._update_critic(batch, metrics=metrics)
-
-            # 11a. draft policy-owned 权重快照：必须在 update_actor **之前**。
-            #      本步采到的 hidden 是 compute_log_prob 那次前向产的，用的是本步
-            #      任何一次 mini-batch 更新**之前**的权重。teacher lm_head 和 draft
-            #      token embedding 都必须来自这批权重。放到 update_actor 之后会把
-            #      「更新后的权重」配到「更新前的 hidden」上，这个组合不对应任何
-            #      真实存在过的模型。SpeCo 同样把 sync 放在更新之前
-            #      （speco_ray_trainer.py:1891 vs :1895）。
-            if train_draft:
-                with marked_timer("draft_teacher_snapshot", timing_raw, color="purple"):
-                    self.actor_rollout_wg.snapshot_draft_teacher(batch)
-
-            # 11. update actor
-            if self.config.trainer.critic_warmup <= self.global_steps:
-                with marked_timer("update_actor", timing_raw, color="red"):
-                    batch = self._update_actor(batch, metrics=metrics)
-
-            # === 增加 Actor 步数 ===
-            self.actor_steps += 1
+        # 9. Deferred draft training AFTER update_actor (policy activations & grads released)
+        # This is what v1/v2 bought with an entire extra rollout -- v3 gets it by stashing features
+        # during compute_log_prob and training here, after the policy is done with the step.
+        if train_draft:
+            with marked_timer("update_draft", timing_raw, color="purple"):
+                self._update_draft_deferred(batch, metrics=metrics)
+            self.draft_steps += 1
             logger.info(f"[Serial Training] Global Step {self.global_steps}: "
-                        f"Actor step {self.actor_steps}/{self.actor_training_steps} 完成")
-
-            # 12. draft 训练：必须在 update_actor **之后**。
-            #     此时 policy 的激活与梯度已释放，draft 训练的显存与 policy 峰值错开
-            #     （这正是 v1/v2 用「独立步」换来的性质，v3 不必再付那次 rollout）。
-            #     teacher 快照不在这里取 —— 见 11a，它必须早于 update_actor。
-            if train_draft:
-                with marked_timer("update_draft", timing_raw, color="purple"):
-                    self._update_draft_deferred(batch, metrics=metrics)
-                self.draft_steps += 1
-                logger.info(f"[Serial Training] Global Step {self.global_steps}: "
-                            f"Draft step {self.draft_steps}/{self.draft_training_steps} 完成")
-            # [20260908] 未训练的步不再补 0。
-            # 早先为了"每步都有值、曲线不断"而补 0，但代价更大：draft/draft_loss 变成
-            # k-1 个 0 夹一个真实值的锯齿，跨步平均被 0 拉低到真实值的约 1/k，
-            # 肉眼和聚合都读不出真实走势。现在改为只在真正训练的步写这些键 ——
-            # TensorBoard / jsonl 对缺失步是断点而非 0，曲线只连真实值。
+                        f"Draft step {self.draft_steps}/{self.draft_training_steps} 完成")
 
         return batch
-
-    # [20260908] 已删除 _DRAFT_METRIC_KEYS / _fill_draft_metrics_when_skipped。
-    # 它们的用途是给未训练的步补 draft/* = 0，好让曲线每步都有值。实际效果相反：
-    # draft/draft_loss 变成 k-1 个 0 夹一个真实值的锯齿，跨步聚合被 0 拉低到
-    # 真实值的约 1/k，趋势读不出来。现在只在真正训练的步写这些键，缺失步在
-    # TensorBoard / jsonl 里是断点，曲线只连真实值。
-    # draft 指标的键名由 worker 侧 update_draft_deferred 单独产出
-    # （engine_workers.py 里 draft_loss / draft_loss_first / draft_loss_last /
-    # draft_time_s 那段），不再在 trainer 侧维护一份副本。
 
     def _update_draft_deferred(self, batch: KVBatchMeta, metrics: dict) -> None:
         """v3：用本步采集的特征训练 draft（在 update_actor 之后调用）。
@@ -2216,18 +2041,14 @@ class PPOTrainer(ABC):
             }
         )
 
-        # === 串行训练专用 metrics ===
-        if self._is_serial_training_enabled():
-            metrics.update({
-                "training/global_steps": self.global_steps,
-                # v3 语义：actor_steps 每步递增（每步都是 Actor 步），
-                # draft_steps 每 k 步递增。分母 draft_training_steps = actor // k
-                # 仍然对得上，只是它现在表示「draft 训练次数」而非「Draft 步数」。
-                "training/actor_steps": self.actor_steps,
-                "training/draft_steps": self.draft_steps,
-                "training/actor_progress": self.actor_steps / self.actor_training_steps if self.actor_training_steps > 0 else 0,
-                "training/draft_progress": self.draft_steps / self.draft_training_steps if self.draft_training_steps > 0 else 0,
-            })
+        # === 训练进度 metrics（无条件记录，draft 不训练时 draft_steps 为 0）===
+        metrics.update({
+            "training/global_steps": self.global_steps,
+            "training/actor_steps": self.actor_steps,
+            "training/draft_steps": self.draft_steps,
+            "training/actor_progress": self.actor_steps / self.actor_training_steps if self.actor_training_steps > 0 else 0,
+            "training/draft_progress": self.draft_steps / self.draft_training_steps if self.draft_training_steps > 0 else 0,
+        })
 
         # 4. EAGLE3/MTP speculative-decoding acceptance from the vLLM global StatLogger.
         # vLLM V1 exposes spec-decode counts only in the per-step global
