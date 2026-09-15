@@ -141,7 +141,7 @@ class Eagle3HiddenCapture:
 
         The full aux hidden is (S, B, H*num_aux); at S~6k, H=4096, num_aux=3 that is
         ~145 MB per sequence, which the deferred-training design cannot afford to
-        stash (see 开发设计/串行训练/方案设计：SpeCo式采集与延后训练_v3.md §2).
+        stash (see the v3 collect/deferred-training design doc).
         Slicing inside the hook keeps only the rows a
         :class:`~verl.models.eagle3.collect_plan.CollectPlan` asked for, so the
         stash cost scales with rows-used rather than sequence length.

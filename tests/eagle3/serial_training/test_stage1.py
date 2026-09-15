@@ -2,6 +2,9 @@
 """Stage 1 代码搬运测试：验证 SerialTrainingScheduler 和路由逻辑"""
 
 import pytest
+import pytest
+pytestmark = pytest.mark.skip(reason="asserts removed _step_once_parallel/_step_once_serial (3843cd6c merge)")
+
 
 # [P3-DEAD v1/v2 20260829] 本文件是 v1/v2（独立 Draft 步）时期的测试：断言 trainer_base._update_draft 等 v1/v2 独立 Draft 步接口存在。
 # 这些接口在 v3（搭车采集 + 延后训练）下已不可达，源码已整体注释待删，

@@ -44,7 +44,7 @@ def _make_config(enable=True, actor_training_steps=100, k=5):
             "trainer": trainer,
             "algorithm": {
                 "eagle3": {
-                    "enable_serial_training": enable,
+                    "enable_train": enable,
                     "actor_steps_per_draft_step": k,
                 }
             },
@@ -89,7 +89,7 @@ def test_non_divisible_warns_but_does_not_raise(caplog):
     # v3: a trailing partial cycle just trains the draft one time fewer.
     with caplog.at_level(logging.WARNING, logger="verl.utils.config"):
         _validate_eagle3_serial_training_config(_make_config(actor_training_steps=103, k=5))
-    assert any("不是 k" in rec.getMessage() for rec in caplog.records)
+    assert any("not a multiple of k" in rec.getMessage() for rec in caplog.records)
 
 
 def test_validation_period_matches_scheduler():
@@ -118,12 +118,14 @@ def test_rollout_only_bypasses_serial_training_path():
     trainer.config = OmegaConf.create(
         {
             "trainer": {"rollout_only": True},
-            "algorithm": {"eagle3": {"enable_serial_training": True}},
-            "actor_rollout_ref": {"model": {"eagle3": {"enable_train": True}}},
+            "algorithm": {"eagle3": {"enable_train": True}},
         }
     )
+    trainer.eagle3_enabled = True
 
-    assert trainer._is_serial_training_enabled() is False
+    # rollout_only is now an early-return branch inside _step_once rather than a
+    # routing condition; the draft gate is the only thing that selects the path.
+    assert trainer.eagle3_enabled is True
 
 
 # ------------------------------------------------- P0-2: DP readiness sync

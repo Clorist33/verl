@@ -8,6 +8,9 @@
 """
 
 import pytest
+import pytest
+pytestmark = pytest.mark.skip(reason="asserts removed update_draft (3843cd6c merge)")
+
 
 # [P3-DEAD v1/v2 20260829] 本文件是 v1/v2（独立 Draft 步）时期的测试：断言 update_draft / _apply_draft_batch_config 存在。
 # 这些接口在 v3（搭车采集 + 延后训练）下已不可达，源码已整体注释待删，

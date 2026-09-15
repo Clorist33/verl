@@ -32,67 +32,58 @@ def test_1_config_validation():
     from omegaconf import OmegaConf
     from verl.trainer.ppo.v1.trainer_base import PPOTrainer
 
-    print("\n场景 1.1: actor_training_steps 未设置（应该报错）")
-    try:
-        config = OmegaConf.create({
-            'algorithm': {
-                'eagle3': {
-                    'enable_train': True,
-                    'actor_steps_per_draft_step': 5,
-                }
-            },
-            'trainer': {
-                # actor_training_steps 未设置
+    print("\n场景 1.1: actor_training_steps 未设置（v3: fallback 到 total_training_steps）")
+    config = OmegaConf.create({
+        'algorithm': {
+            'eagle3': {
+                'enable_train': True,
+                'actor_steps_per_draft_step': 5,
             }
-        })
+        },
+        'trainer': {
+            # actor_training_steps 未设置
+        }
+    })
 
-        # 模拟 trainer 初始化
-        trainer = Mock()
-        trainer.config = config
-        trainer._is_serial_training_enabled = lambda: True
+    # 模拟 trainer 初始化（v3：fallback 到 total_training_steps，须提前设置）
+    trainer = Mock()
+    trainer.config = config
+    trainer.total_training_steps = 1000  # 模拟已有的总步数
 
-        # 尝试调用初始化方法
-        PPOTrainer._initialize_serial_training_config(trainer)
+    # 尝试调用初始化方法
+    PPOTrainer._initialize_serial_training_config(trainer)
 
-        print("  ✗ 应该抛出 ValueError")
-        return False
+    # v3: actor_training_steps fallback 到 total_training_steps（draft 不训练场景）
+    assert trainer.actor_training_steps == 1000
+    assert trainer.draft_training_steps == 200  # 1000 // 5
+    assert trainer.total_training_steps == 1000
 
-    except ValueError as e:
-        if "必须设置 'actor_training_steps'" in str(e):
-            print(f"  ✓ 正确抛出 ValueError: {str(e)[:80]}...")
-        else:
-            print(f"  ✗ 错误信息不正确: {e}")
-            return False
+    print(f"  ✓ 无 actor_training_steps 时 fallback 到 total={trainer.total_training_steps}")
 
-    print("\n场景 1.2: actor_training_steps 不是 k 的整数倍（应该报错）")
-    try:
-        config = OmegaConf.create({
-            'algorithm': {
-                'eagle3': {
-                    'enable_train': True,
-                    'actor_steps_per_draft_step': 5,
-                }
-            },
-            'trainer': {
-                'actor_training_steps': 1003,  # 1003 % 5 != 0
+    print("\n场景 1.2: actor_training_steps 不是 k 的整数倍（v3: 只警告不报错）")
+    config = OmegaConf.create({
+        'algorithm': {
+            'eagle3': {
+                'enable_train': True,
+                'actor_steps_per_draft_step': 5,
             }
-        })
+        },
+        'trainer': {
+            'actor_training_steps': 1003,  # 1003 % 5 != 0 -> 最后 3 步不完整周期
+        }
+    })
 
-        trainer = Mock()
-        trainer.config = config
-        trainer._is_serial_training_enabled = lambda: True
+    trainer = Mock()
+    trainer.config = config
 
-        PPOTrainer._initialize_serial_training_config(trainer)
+    PPOTrainer._initialize_serial_training_config(trainer)
 
-        print("  ✗ 应该抛出 ValueError")
-        return False
+    # v3: 不整除只让最后一个不完整周期少训一次 draft，不影响正确性
+    assert trainer.actor_training_steps == 1003
+    assert trainer.draft_training_steps == 200  # 1003 // 5 = 200（最后 3 步没有 draft）
+    assert trainer.total_training_steps == 1003
 
-    except ValueError as e:
-        if "必须是" in str(e) and "的整数倍" in str(e):
-            print(f"  ✓ 正确抛出 ValueError: {str(e)[:80]}...")
-        else:
-            print(f"  ✗ 错误信息不正确: {e}")
-            return False
+    print(f"  ✓ v3 允许不整除：actor={trainer.actor_training_steps}, draft={trainer.draft_training_steps}")
 
     print("\n场景 1.3: 配置正确（应该通过）")
     try:
@@ -114,10 +105,10 @@ def test_1_config_validation():
 
         PPOTrainer._initialize_serial_training_config(trainer)
 
-        # 验证计算结果
+        # 验证计算结果（v3：total == actor，draft_training_steps 是训练次数不是步数）
         assert trainer.actor_training_steps == 1000
-        assert trainer.draft_training_steps == 200
-        assert trainer.total_training_steps == 1200
+        assert trainer.draft_training_steps == 200  # 1000 // 5 = draft 被训练 200 次
+        assert trainer.total_training_steps == 1000  # v3: total == actor（每步都是 actor 步）
         assert trainer.actor_steps == 0
         assert trainer.draft_steps == 0
 
@@ -159,7 +150,6 @@ def test_2_initialization():
 
     trainer = Mock()
     trainer.config = config
-    trainer._is_serial_training_enabled = lambda: True
 
     PPOTrainer._initialize_serial_training_config(trainer)
 
@@ -421,7 +411,6 @@ def test_7_end_to_end_simulation():
 
     trainer = Mock()
     trainer.config = config
-    trainer._is_serial_training_enabled = lambda: True
 
     # 2. 初始化
     PPOTrainer._initialize_serial_training_config(trainer)

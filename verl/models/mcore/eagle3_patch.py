@@ -55,36 +55,39 @@ except ImportError:  # pragma: no cover
 
 
 class _NeverRaised(Exception):
-    """占位异常：torch 未提供 OutOfMemoryError 时使用，保证 except 子句语法合法且永不命中。"""
+    """Placeholder exception used when torch has no OutOfMemoryError, so the except
+    clause stays syntactically valid and can never match."""
 
 
-# ---- OOM 识别（两处 draft 异常处理共用）----
-# torch.OutOfMemoryError 在 torch 2.x 提供；torch_npu 的 NPU OOM 也抛这个类
-# （2026-08-26 日志实证: OutOfMemoryError('NPU out of memory. Tried to allocate ...')）。
-# 必须用异常类型判断，不要用 "out of memory" in str(e) —— 后者依赖错误文案，
-# 换版本或换后端就失效，是之前 82 次静默失败没被及时发现的帮凶之一。
+# ---- OOM detection (shared by both draft exception handlers) ----
+# torch.OutOfMemoryError exists from torch 2.x, and torch_npu's NPU OOM raises the same
+# class (verified in a 2026-08-26 log: OutOfMemoryError('NPU out of memory. Tried to
+# allocate ...')). Match on the exception type, never on "out of memory" in str(e):
+# string matching depends on the error text and breaks on a torch upgrade or a backend
+# switch -- one reason the earlier 82 silent failures went unnoticed for so long.
 _OOM_ERRORS: tuple = tuple(
     e
     for e in (getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None))
     if isinstance(e, type) and issubclass(e, BaseException)
 )
-if not _OOM_ERRORS:  # pragma: no cover - 极老版本 torch 兜底，交给通用分支处理
+if not _OOM_ERRORS:  # pragma: no cover - fallback for very old torch; handled by the generic branch
     _OOM_ERRORS = (_NeverRaised,)
 
 
 def _eagle3_empty_cache() -> None:
-    """清 NPU/CUDA 碎片显存，阻断 OOM 累积溢出到 policy 路径。自身异常不外抛。"""
+    """Release fragmented NPU/CUDA memory so OOM does not spill into the policy path.
+    Never raises."""
     try:
         if hasattr(torch, "npu") and torch.npu.is_available():
             torch.npu.empty_cache()
         elif torch.cuda.is_available():
             torch.cuda.empty_cache()
     except Exception as cache_err:
-        logger.warning("eagle3_patch: empty_cache() 失败: %r", cache_err)
+        logger.warning("eagle3_patch: empty_cache() failed: %r", cache_err)
 
 
 def _eagle3_strict_draft() -> bool:
-    """EAGLE3_STRICT_DRAFT=1 时，并行路径的 draft 失败也直接抛出（调试用）。"""
+    """EAGLE3_STRICT_DRAFT=1 makes draft failures raise instead of being swallowed."""
     return os.getenv("EAGLE3_STRICT_DRAFT", "0") == "1"
 
 
@@ -100,7 +103,7 @@ def _get_patching_model(model: torch.nn.Module):
     logger.warning("eagle3_patch: %s is not a supported model for _postprocess patch", type(model).__name__)
     return None
 
-# ========================================draft前向的入口========================================
+# ======================================== draft forward entry point ========================================
 def patch_eagle3_postprocess(
     model: torch.nn.Module,
     draft_module: torch.nn.Module,
@@ -112,12 +115,12 @@ def patch_eagle3_postprocess(
     """Attach the draft/capture/config to the GPTModel and swap in the EAGLE3
     ``_postprocess``. Idempotent (re-patching updates the attached objects)."""
 
-    # 取 policy 的 GPTModel
+    # Unwrap to the policy's GPTModel.
     m = _get_patching_model(model)
     if m is None:
         return
 
-    
+
     # Wrap the draft in a single-element list so nn.Module.__setattr__ does NOT
     # auto-register it as a submodule. If it were a submodule, its params would
     # leak into the policy's named_parameters()/state_dict(), and mbridge's
@@ -125,32 +128,30 @@ def patch_eagle3_postprocess(
     # -> _weight_name_mapping_other does name.split(".")[2] -> IndexError. The
     # draft has its OWN load path (setup_eagle3_training) + optimizer + checkpoint,
     # so it must stay out of the policy submodule tree.
-    m._eagle3_draft = [draft_module]  # 把 draft 用单元素列表包起来挂上去。目的是防止 nn.Module.__setattr__ 把它自动注册成 policy 的子模块。
-    m._eagle3_capture = capture       # 挂 hidden capture 句柄
-    m._eagle3_ttt_length = int(ttt_length)      # 挂 TTT 长度(默认是1)
-    m._eagle3_gamma = float(gamma)      # TTT 时间衰减(0.8)
-    m._eagle3_temperature = float(temperature)      # softmax 温度(1.0)
+    m._eagle3_draft = [draft_module]
+    m._eagle3_capture = capture                 # hidden capture handle
+    m._eagle3_ttt_length = int(ttt_length)      # TTT length (default 1)
+    m._eagle3_gamma = float(gamma)              # TTT time decay (0.8)
+    m._eagle3_temperature = float(temperature)  # softmax temperature (1.0)
     if not hasattr(m, "_eagle3_draft_losses"):
-        m._eagle3_draft_losses = []     # 初始化 loss 暂存列表
+        m._eagle3_draft_losses = []             # stash for the per-step draft losses
     if not hasattr(m, "_postprocess_backup_eagle3"):
-        m._postprocess_backup_eagle3 = m._postprocess       # 备份原方法
+        m._postprocess_backup_eagle3 = m._postprocess  # keep the original for unpatch
 
-    # 替换！！！！！！这里重点看
-    # 用 patch_eagle3_postprocess → 替换 gpt._postprocess,实现每次policy前向后跑 draft
-    # 换的效果：原本 policy 前向结束后调 self._postprocess(hidden_states, ...) 只算 policy logits;打完补丁后,_postprocess 指向 _megatron_gptmodel_postprocess_eagle3(:156),每次 policy 前向都会顺带跑 draft 前向 + 算 loss 并暂存。
+    # Point _postprocess at the EAGLE3 version: instead of only computing policy logits,
+    # it also runs the draft forward and stashes the loss on every policy forward.
     m._postprocess = _megatron_gptmodel_postprocess_eagle3.__get__(m, m.__class__)
 
-    # 绑定 _postprocess 路由的两个分支方法到模型实例
+    # Bind the two routing branches onto the model instance.
     m._eagle3_collect_features_step = _eagle3_collect_features_step.__get__(m, m.__class__)
     m._eagle3_actor_only_step = _eagle3_actor_only_step.__get__(m, m.__class__)
 
-    logger.warning("-" * 50)
     logger.warning("DRAFT-TRAIN: _postprocess hook registered on GPTModel, ttt_length=%d", ttt_length)
-    logger.warning("-" * 50)
 
 
 def unpatch_eagle3_postprocess(model: torch.nn.Module):
-    """Restore the original ``_postprocess`` and drop attached EAGLE3 state. 恢复原 _postprocess,删除挂的所有 _eagle3_* 属性。训练结束/切换模式时用"""
+    """Restore the original ``_postprocess`` and drop every attached ``_eagle3_*``
+    attribute. Used when training ends or the mode changes."""
     m = _get_patching_model(model)
     if m is None:
         return
@@ -165,7 +166,7 @@ def unpatch_eagle3_postprocess(model: torch.nn.Module):
         if hasattr(m, attr):
             delattr(m, attr)
 
-# ========================================draft-loss的入口========================================
+# ======================================== draft-loss entry point ========================================
 def stash_draft_loss(model: torch.nn.Module, loss: torch.Tensor) -> bool:
     """Stash one draft loss for ``drain_draft_losses`` to collect. Returns success.
 
@@ -251,36 +252,45 @@ def _megatron_gptmodel_postprocess_eagle3(
     output_processor_context=None,
     is_spec_decode=None,
 ):
-    """EAGLE3 postprocess: policy logits unchanged (teacher) + draft L_draft stash (路由入口).
+    """EAGLE3 postprocess: policy logits unchanged (teacher) + draft L_draft stash.
 
-    【路由方法】根据标志决定执行哪种训练模式。
-    本方法不包含任何业务逻辑，只做路由判断。
+    Routing entry point, driven by two flags on the model instance.
 
-    三条分支：
-    1. 采集步（collect_only）：只把 draft 训练要的 hidden 采到 host，不训 draft
-    2. 串行模式 - Actor 训练步：禁用 draft
-    3. 并行模式（原有）：actor 和 draft 同时训练
+    Three branches:
+    1. ``_eagle3_collect_only`` -> stash the draft's training features on host and
+       return the policy logits; the draft is NOT trained here;
+    2. ``not _eagle3_enable_draft_training`` -> actor training step, policy logits only,
+       draft untouched;
+    3. otherwise -> policy logits plus an in-forward draft pass (forward + loss + stash).
+
+    Branch 3 should be unreachable in v3: the draft is trained by
+    ``update_draft_deferred`` after ``update_actor``, and the trainer sets
+    ``enable_draft_training=False`` on every step (trainer_base ``_step_once`` step 4a).
+    It stays reachable only because the flag is read with ``getattr(..., True)``, so a
+    forward where ``forward_step`` never attached the flag falls through to it and runs a
+    draft forward mid actor-step. That is a flag-plumbing bug, not a supported mode -- the
+    likely symptom is OOM.
     """
-    # 提取标志
-    # 注意：标志由 transformer_impl.forward_step 挂到模型实例上（见
-    # _eagle3_enable_draft_training）。不能从 extra_block_kwargs 读——那是 decoder 层的 kwargs，
-    # 是个 dict 且从不携带这些自定义标志，getattr 永远拿不到值会导致串行模式静默失效。
+    # Read the flag that transformer_impl.forward_step attached to the model instance
+    # (see _eagle3_enable_draft_training). It deliberately does NOT come from
+    # extra_block_kwargs: those are decoder-layer kwargs, a dict that never carries these
+    # custom flags, so getattr would always miss and mode selection would fail silently.
     enable_draft_training = getattr(self, "_eagle3_enable_draft_training", True)
 
     if getattr(self, "_eagle3_collect_only", False):
-        # === v3 延后训练：只采集特征，不在本次前向里训 draft ===
-        # 挂在 compute_log_prob 那次前向上（PPO 本来就要跑），把 draft 训练需要的
-        # hidden 采下来存到 host，真正的训练在 update_actor 返回之后进行。
+        # Deferred training: collect features only. This runs on the compute_log_prob
+        # forward (which PPO performs anyway); the draft is trained after update_actor
+        # returns, using the hidden states stashed here.
         return self._eagle3_collect_features_step(
             hidden_states, input_ids, position_ids, loss_mask, runtime_gather_output
         )
     elif not enable_draft_training:
-        # === 串行模式：Actor 训练步（禁用 draft）===
+        # Actor training step: no draft involvement.
         return self._eagle3_actor_only_step(
             hidden_states, runtime_gather_output
         )
-    # === 并行模式（默认）：policy + draft 同步训练 ===
-    # 原版逻辑，算 policy logits，返回给上层做 policy loss。完全不动，保证 policy 训练不受影响。
+    # === Default path: policy logits, returned to the caller for the policy loss,
+    # with the draft forward folded in when the gating below opens. ===
     output_weight = None
     if self.share_embeddings_and_output_weights:
         output_weight = self.shared_embedding_or_output_weight()
@@ -314,8 +324,8 @@ def _megatron_gptmodel_postprocess_eagle3(
         )
     if draft is not None and capture is not None and self.training and loss_mask is not None:
         try:
-            # draft 前向 + loss 计算 + 暂存：与串行路径共用 _eagle3_draft_forward_and_stash_loss，
-            # 唯一真源。本函数只负责"失败了也不能拖死 policy 训练"的异常策略。
+            # Draft forward + loss + stash. This function only owns the failure policy
+            # ("a draft failure must not take down policy training").
             _eagle3_draft_forward_and_stash_loss(
                 self,
                 hidden_states=hidden_states,
@@ -326,33 +336,38 @@ def _megatron_gptmodel_postprocess_eagle3(
                 logits=logits,
             )
         except _OOM_ERRORS as e:
-            # OOM 单独成支：这是最常见的 draft 失败原因，必须计数 + ERROR 级别可见。
-            # 仍然吞掉（并行模式的设计意图是 draft 挂了也不能拖死 policy 训练），
-            # 但绝不能像以前那样只打一条 WARNING 就算完 —— 2026-08-26 那次
-            # 82 次 OOM 全被 WARNING 淹没，导致"draft 根本没训练"整轮没被发现。
+            # OOM gets its own branch: it is the most common draft failure and must be
+            # counted and surfaced at ERROR level. It is still swallowed (a draft failure
+            # must not take down policy training), but never as a lone WARNING the way it
+            # used to be -- on 2026-08-26 82 OOMs drowned in WARNINGs and a run where the
+            # draft never trained went unnoticed.
             self._eagle3_draft_oom_count = getattr(self, "_eagle3_draft_oom_count", 0) + 1
             self._eagle3_draft_fail_count = getattr(self, "_eagle3_draft_fail_count", 0) + 1
             logger.error(
-                "eagle3_patch: draft 路径 OOM（本 rank 累计 %d 次，本 microbatch 的 draft loss 被丢弃）: %r",
+                "eagle3_patch: draft path OOM (rank cumulative %d; this microbatch's draft "
+                "loss is discarded): %r",
                 self._eagle3_draft_oom_count,
                 e,
             )
             if self._eagle3_draft_oom_count in (1, 10, 100) or self._eagle3_draft_oom_count % 500 == 0:
                 logger.error(
-                    "eagle3_patch: draft OOM 已累计 %d 次。draft 正在被静默跳过、几乎没有真正训练。"
-                    "请检查 (1) 串行模式下 Actor 步是否漏关 draft（enable_draft_training 是否真的传到了 "
-                    "forward_step）(2) draft 的 micro_batch_size 是否过大。"
-                    "设 EAGLE3_STRICT_DRAFT=1 可让 draft 失败直接抛出以便定位。",
+                    "eagle3_patch: %d draft OOMs so far. The draft is being skipped silently "
+                    "and is barely training. Check (1) whether the actor step is failing to "
+                    "disable draft (is enable_draft_training actually reaching forward_step?) "
+                    "(2) whether the draft micro_batch_size is too large. "
+                    "Set EAGLE3_STRICT_DRAFT=1 to let draft failures raise for diagnosis.",
                     self._eagle3_draft_oom_count,
                 )
             _eagle3_empty_cache()
             if _eagle3_strict_draft():
                 raise
         except Exception as e:
-            # 非 OOM 失败（形状不匹配、d2t/t2d 越界等）几乎都是真 bug，不该被降级成 WARNING。
+            # Non-OOM failures (shape mismatch, d2t/t2d out of range, ...) are almost
+            # always real bugs and must not be downgraded to a WARNING.
             self._eagle3_draft_fail_count = getattr(self, "_eagle3_draft_fail_count", 0) + 1
             logger.error(
-                "eagle3_patch: draft 路径抛异常（本 rank 累计 %d 次，本 microbatch 的 draft loss 被丢弃）: %r",
+                "eagle3_patch: draft path raised (rank cumulative %d; this microbatch's draft "
+                "loss is discarded): %r",
                 self._eagle3_draft_fail_count,
                 e,
             )
@@ -367,7 +382,7 @@ def _megatron_gptmodel_postprocess_eagle3(
 
 
 def _eagle3_actor_only_step(self, hidden_states, runtime_gather_output):
-    """串行模式 - Actor 训练步：只计算 policy logits，禁用 draft（新增方法）"""
+    """Actor training step: policy logits only, draft disabled."""
     output_weight = None
     if self.share_embeddings_and_output_weights:
         output_weight = self.shared_embedding_or_output_weight()
@@ -375,7 +390,7 @@ def _eagle3_actor_only_step(self, hidden_states, runtime_gather_output):
     if not self.post_process:
         return hidden_states
 
-    # 计算 policy logits
+    # Policy logits only.
     logits, _ = self.output_layer(hidden_states, weight=output_weight, runtime_gather_output=runtime_gather_output)
     if logits is not None:
         logits = logits.transpose(0, 1).contiguous()  # [s b v] -> [b s v]
@@ -392,28 +407,32 @@ def _eagle3_draft_forward_and_stash_loss(
     output_weight,
     logits,
 ):
-    """Draft 前向 + loss 计算 + 暂存：串行与并行**共用同一份实现**。
+    """Draft forward + loss + stash: the single shared implementation.
 
-    这份实现直接来自并行路径（backup/before-serial-training 分支已验证正确的版本），
-    抽出来成为唯一真源。串行路径过去手抄了一份，抄写中丢了 SP gather、抄错了
-    compute_draft_loss 的参数名和 ttt_length 默认值、抄漏了 loss_mask 的维度判断，
-    连续崩了三次。抽成公共函数后，draft 训练逻辑只有一处定义，不会再出现
-    "改一处漏一处"。
+    Extracted from the verified backup/before-serial-training version so the draft
+    training logic has exactly one definition. The previous hand-copied duplicate had
+    dropped the SP gather, got compute_draft_loss argument names and the ttt_length
+    default wrong, and missed the loss_mask dimension handling -- three consecutive
+    crashes from copy drift. One definition means a fix cannot be applied to only one
+    of the callers.
 
-    调用方各自负责异常策略（并行吞掉保 policy 存活；串行抛出，因为串行 Draft 步
-    的唯一目的就是训 draft，吞掉会空转还伪装成成功）和 capture.clear()。
+    Callers own their own failure policy (one swallows failures to keep policy training
+    alive; the other raises, because its only purpose is training the draft, so
+    swallowing would waste the step and still report success) and capture.clear().
 
     Returns:
-        compute_draft_loss 的返回 dict（loss 已 append 到 self._eagle3_draft_losses）
+        The dict returned by compute_draft_loss (the loss has already been appended to
+        ``self._eagle3_draft_losses``).
     """
     # aux hidden captured in-flight during the decoder forward (detached).
     # Under sequence_parallel (forced on when TP>1), the captured hidden is
-    # SP-sharded on the sequence dim: (S/TP, B, H*num_aux). The draft is a
-    # REPLICATED nn.Module (no TP), and its input_emb = embed_tokens(input_ids)
-    # is FULL sequence, so cat(input_emb, hidden) needs full-seq aux too. Gather
-    # across the SP region here (seqlen-first, gather dim 0), THEN transpose to
-    # (B, S, H*num_aux) as draft.forward expects. aux is detached, so this gather
-    # never feeds gradient back into the policy.
+    # SP-sharded on the sequence dim: (S/TP, B, H*num_aux). The draft
+    # (MegatronEagle3DraftModel) is TP-sharded on the HIDDEN dim, not the sequence
+    # dim, and its input_emb = embed_tokens(input_ids) is FULL sequence, so
+    # cat(input_emb, hidden) needs full-seq aux too. Gather across the SP region
+    # here (seqlen-first, gather dim 0), THEN transpose to (B, S, H*num_aux) as
+    # draft.forward expects. aux is detached, so this gather never feeds gradient
+    # back into the policy.
     capture = getattr(self, "_eagle3_capture", None)
     draft = self._eagle3_draft[0]
 
@@ -430,23 +449,27 @@ def _eagle3_draft_forward_and_stash_loss(
         eagle_loss_mask = eagle_loss_mask.unsqueeze(0)
     draft_input_ids = input_ids if input_ids.dim() == 2 else input_ids.unsqueeze(0)
 
-    # ---- EAGLE 对齐：token 相对 hidden 左移一位（P1-1 修复，2026-08-29）----
-    # 推理时（vllm-ascend llm_base_proposer.py:1434 "Shift the input ids by one
-    # token"）draft 的一步输入是 (f[p], x[p+1])：hidden 停在 p，token 是刚采样出
-    # 的下一个。训练必须复刻这个差位，否则 draft 学到的融合方式与推理喂法错开
-    # 一格。初始 ckpt 实验实证：正确对齐 loss 0.87/top1 79%，不移位 loss 9.28/
-    # top1 6.9%（开发过程记录/串行训练/串行版本2/P1-1对齐核实结论-20260829.md）。
+    # ---- EAGLE alignment: the token is shifted one position left of the hidden ----
+    # At inference (vllm-ascend llm_base_proposer.py:1434, "Shift the input ids by one
+    # token") one draft step takes (f[p], x[p+1]): the hidden sits at p while the token
+    # is the freshly sampled next one. Training must reproduce that offset, otherwise
+    # the fusion the draft learns is misaligned by one position from how inference
+    # feeds it. Measured on the initial ckpt: correct alignment gives loss 0.87 /
+    # top1 79%, while no shift gives loss 9.28 / top1 6.9%.
     #
-    # 行 p 的训练样本 = (f[p], x[p+1]) -> P(x[p+2])：
-    #   input_ids 左移一位（末行重复自身，其 teacher 由 shift_teacher_left 的
-    #   valid[:,-1]=False 掐掉，不产生 loss）；
-    #   loss_mask 左移两位取【被预测 token x[p+2]】的掩码（SpeCo 同款语义，
-    #   base_trainer.py:2938 的 mask[2:2+L]），尾部补 0。
+    # Row p's training sample = (f[p], x[p+1]) -> P(x[p+2]):
+    #   input_ids shift left by one (the last row repeats itself; its teacher is
+    #   suppressed by shift_teacher_left's valid[:,-1]=False, so it produces no loss);
+    #   loss_mask shifts left by two to pick up the mask of the predicted token x[p+2]
+    #   (same semantics as SpeCo base_trainer.py:2938's mask[2:2+L]), zero-padded at
+    #   the tail.
     #
-    # 已知限界：若一个 micro-batch 把多条序列打包进同一行（THD packing），移位在
-    # 序列边界处会串到下一条的开头 —— 这与本函数里 teacher 左移的既有行为一致
-    # （每条序列至多污染 1-2 行，且通常被 loss_mask 的 prompt 段挡住），当前
-    # 配置（micro_batch_size_per_gpu=1，一行一序列）不触发。
+    # Known limitation: if one micro-batch packs several sequences into a single row
+    # (THD packing), the shift bleeds across the sequence boundary into the start of
+    # the next one. That matches the existing teacher left-shift in this function (each
+    # sequence contaminates at most 1-2 rows, usually masked out by the prompt section
+    # of loss_mask), and the current config (micro_batch_size_per_gpu=1, one sequence
+    # per row) does not trigger it.
     draft_input_ids = torch.cat([draft_input_ids[:, 1:], draft_input_ids[:, -1:]], dim=1)
     eagle_loss_mask = torch.cat(
         [eagle_loss_mask[:, 2:], eagle_loss_mask.new_zeros(eagle_loss_mask.shape[0], 2)], dim=1
@@ -511,11 +534,13 @@ def lens_from_loss_mask(loss_mask: torch.Tensor):
     Samples with an all-False row get ``(0, 0)`` and are dropped by the plan's
     length gate rather than producing a bogus window.
 
-    P2#5 洞守卫（SpeCo 同款处理）：loss_mask 在 response 中间有 False（多轮/tool 数据）
-    时，response_len 等于 True 总数，可能小于实际 span；这与 SpeCo 同款（它也是取
-    continuous window，不跳洞）——差异只在 prompt_len/response_len 的计算精度。
-    检测到非连续 mask（既有 True 又有 False 夹在其中）时打 WARNING，便于多轮数据
-    切换后发现问题，但不拦截（当前单轮数学数据无影响）。
+    Hole guard (same treatment as SpeCo): when ``loss_mask`` has False in the middle of
+    a response (multi-turn / tool data), ``response_len`` equals the count of Trues and
+    may be smaller than the actual span. This matches SpeCo, which also takes a
+    continuous window and does not skip holes -- the difference is only in how precisely
+    prompt_len/response_len are computed. A non-contiguous mask (True with False in
+    between) logs a WARNING so multi-turn data is noticed, but it does not block (no
+    impact for the current single-turn math data).
     """
     if loss_mask.dim() == 1:
         loss_mask = loss_mask.unsqueeze(0)

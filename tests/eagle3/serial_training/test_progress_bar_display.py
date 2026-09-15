@@ -8,6 +8,9 @@
 """
 
 import sys
+import pytest
+pytestmark = pytest.mark.skip(reason="asserts removed _current_training_type (3843cd6c merge)")
+
 import inspect
 
 # 添加 verl 到路径

@@ -112,6 +112,10 @@ def test_all_return_paths_are_reachable_and_concatable(monkeypatch):
         "verl.models.eagle3.deferred_training.refresh_frozen_teacher_head",
         lambda eng, global_step=None: calls.append(global_step),
     )
+    monkeypatch.setattr(
+        "verl.models.eagle3.deferred_training.refresh_frozen_draft_embedding",
+        lambda eng, global_step=None: True,
+    )
 
     engine_on = type(
         "E",

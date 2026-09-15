@@ -11,6 +11,9 @@
 """
 
 import sys
+import pytest
+pytestmark = pytest.mark.skip(reason="asserts removed _step_once_serial (3843cd6c merge)")
+
 import inspect
 
 # 添加 verl 到路径

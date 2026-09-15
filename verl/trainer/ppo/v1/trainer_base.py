@@ -297,7 +297,7 @@ class PPOTrainer(ABC):
                 resource_pool=resource_pool,
                 ray_cls_with_init=worker_dict_cls,
                 **wg_kwargs,
-            )                # 创建 16 个 ActorRolloutRefWorker 实例，每个 worker 在创建时跑 __init__，但 __init__ 只建 engine 对象，不初始化
+            )  # Creates worker instances (e.g., 16 ActorRolloutRefWorker); __init__ builds engine objects but does not initialize weights yet
             spawn_wg = wg_dict.spawn(prefix_set=class_dict.keys())
             all_wg.update(spawn_wg)
             logger.info(f"create worker group {spawn_wg.keys()}")
@@ -312,16 +312,12 @@ class PPOTrainer(ABC):
 
         # 6. initialize actor and ref model engine
         self.actor_rollout_wg = all_wg[str(actor_role)]
-        self.actor_rollout_wg.init_model()                  # Driver 进程 往 16 个 worker 进程发消息。RPC 调所有 worker 的 init_model，会跳到verl/workers/engine_workers.py 的 init_model()
-                                                            # Driver 进程（主进程），self.actor_rollout_wg.init_model()这句指令在主进程
-                                                            # │  通过 Ray 框架，发送 "请执行 init_model()" 消息
-                                                            # ├──► Worker 0 进程（GPU 0）
-                                                            # ├──► Worker 1 进程（GPU 1）
-                                                            # ├──► ...
-                                                            # └──► Worker 15 进程（GPU 15）
-                                                            #  RPC = Remote Procedure Call（远程过程调用）简单说：在进程 A 里调用一个函数，但这个函数真正在进程 B 里执行。
-                                                            # actor_rollout_wg 是一个 RayWorkerGroup，它代表 16 个 worker 的集合。调它的方法 = RPC 到所有 worker。
-        
+        # Driver process sends RPC to all 16 worker processes to call init_model()
+        # (jumps to verl/workers/engine_workers.py:init_model).
+        # RPC = Remote Procedure Call: driver invokes a method that executes in worker processes.
+        # actor_rollout_wg is a RayWorkerGroup representing the worker pool; calling its methods broadcasts to all workers.
+        self.actor_rollout_wg.init_model()
+
 
         logger.info("actor and ref model engine initialized")
 
@@ -441,17 +437,17 @@ class PPOTrainer(ABC):
 
         current_epoch = self.global_steps // self.steps_per_epoch
 
-        # ===创建进度条（只执行1次，每个step只输出一行到日志，会输出初始状态 0/200 [00:00<?, ?it/s] ）==
-        # 创建StringIO buffer来捕获tqdm的输出
+        # Create progress bar (executes once; logs one line per step, e.g., "0/200 [00:00<?, ?it/s]")
+        # StringIO buffer captures tqdm output
         self.tqdm_buffer = StringIO()
 
-        # 检测是否是终端运行
+        # Detect whether running in a terminal
         is_terminal = sys.stdout.isatty()
 
-        # 如果是终端，同时输出到stdout（实时显示）和buffer（记录）
-        # 如果不是终端（重定向到文件），只输出到buffer
+        # If terminal: output to both stdout (live display) and buffer (record)
+        # If non-terminal (redirected to file): output to buffer only
         if is_terminal:
-            # 定义一个简单的Tee类，同时写入多个目标
+            # Simple Tee class to write to multiple targets
             class TeeFile:
                 def __init__(self, *files):
                     self.files = files
@@ -498,7 +494,7 @@ class PPOTrainer(ABC):
                 self.on_step_begin()
 
                 self._start_profiling()
-                batch = self.step(metrics, self.timing_raw)     # 开始进入前向步
+                batch = self.step(metrics, self.timing_raw)  # Enter forward step
                 self._stop_profiling()
 
                 # 2. save checkpoint
@@ -541,13 +537,13 @@ class PPOTrainer(ABC):
                     self.config.trainer.logger, dapo_filtered_reward_counts, self.global_steps
                 )
 
-            # === 更新进度条 ===
+            # Update progress bar
             if self.eagle3_enabled:
                 progress_desc = (
                     f"Global {self.global_steps}/{self.total_training_steps} "
                     f"[Actor {self.actor_steps}/{self.actor_training_steps}]"
                 )
-                if self.draft_steps > 0:  # 有 draft 训练活动时才显示
+                if self.draft_steps > 0:  # Display draft progress only when draft training is active
                     progress_desc += f" [Draft {self.draft_steps}/{self.draft_training_steps}]"
             else:
                 progress_desc = f"Step {self.global_steps}"
@@ -555,19 +551,19 @@ class PPOTrainer(ABC):
             progress_bar.set_description(progress_desc)
             progress_bar.update(1)
 
-            # === 在非终端模式（日志文件）下，只输出最后一行状态 ===
+            # In non-terminal mode (log file), output only the last line of progress bar state
             if not is_terminal:
-                # 获取buffer中的所有内容
+                # Retrieve all content from buffer
                 buffer_content = self.tqdm_buffer.getvalue()
-                # tqdm可能使用\r或\n作为分隔符，需要同时处理
-                # 先把\r替换成\n，然后统一按\n分割
+                # tqdm may use \r or \n as delimiter; handle both
+                # Replace \r with \n first, then split by \n uniformly
                 buffer_content = buffer_content.replace('\r', '\n')
-                # 只取最后一行（最新的进度条状态）
+                # Take only the last line (most recent progress bar state)
                 lines = buffer_content.strip().split('\n')
                 if lines and lines[-1]:
-                    # 输出到真实stdout（会进入日志文件），保留进度条视觉效果
+                    # Output to real stdout (goes to log file), preserving progress bar visual effect
                     print(lines[-1], flush=True)
-                # 清空buffer，准备下一个step
+                # Clear buffer, prepare for next step
                 self.tqdm_buffer.truncate(0)
                 self.tqdm_buffer.seek(0)
 
@@ -589,10 +585,10 @@ class PPOTrainer(ABC):
         assert train_batch_size % self.parameter_sync_step == 0, (
             f"train_batch_size ({train_batch_size}) must be divisible by "
             f"parameter_sync_step ({self.parameter_sync_step})"
-        )   # self.parameter_sync_step 代表？？？？？？？？？？？？？？？？？？？？？
+        )
         sample_batch_size = train_batch_size // self.parameter_sync_step
 
-        self._add_batch_to_generate()  # 进行推理
+        self._add_batch_to_generate()  # Perform inference
 
         metrics_aggregator = MetricsAggregator()
         combined_keys: list = []
@@ -600,7 +596,7 @@ class PPOTrainer(ABC):
         combined_partition_id = "train"
         for _ in range(self.parameter_sync_step):
             iter_metrics: dict = {}
-            batch = self._step_once(iter_metrics, timing_raw, sample_batch_size)    # 进行训练
+            batch = self._step_once(iter_metrics, timing_raw, sample_batch_size)  # Perform training
             sample_count = sum(not tag.get("is_padding", False) for tag in batch.tags)
             metrics_aggregator.add_step_metrics(iter_metrics, sample_count=sample_count)
             combined_keys.extend(batch.keys)
@@ -612,13 +608,13 @@ class PPOTrainer(ABC):
 
 
     def _initialize_serial_training_config(self):
-        """初始化训练配置和计数器（draft 不训练时用默认值）"""
+        """Initialize training config and counters (uses defaults when draft training is disabled)."""
         eagle3_config = self.config.algorithm.get('eagle3', {})
         k = eagle3_config.get('actor_steps_per_draft_step', 5)
 
         actor_training_steps = self.config.trainer.get('actor_training_steps', None)
         if actor_training_steps is None:
-            # draft 不训练时：actor_training_steps = total_training_steps
+            # When draft training is disabled: actor_training_steps = total_training_steps
             actor_training_steps = self.total_training_steps
 
         draft_training_steps = actor_training_steps // k
@@ -707,13 +703,26 @@ class PPOTrainer(ABC):
                 logger.info(f"[Serial Training] Initialized scheduler with k={k}")
             train_draft = self._serial_scheduler.should_train_draft(self.global_steps)
 
-        # 4. Open collection gate when training draft (enables feature harvesting in _compute_old_log_prob)
+        # 4a. The draft is NEVER trained inside the policy forward -- v3 trains it in
+        # update_draft_deferred, after update_actor. So this flag is False on EVERY step,
+        # not just draft steps, and must be set unconditionally.
+        #
+        # Setting it only under `if train_draft` was a real bug: on a non-draft step the
+        # attribute did not exist yet, `_update_actor`'s `hasattr` guard skipped the
+        # re-injection, and worker-side forward_step fell back to its default
+        # enable_draft_training=True (transformer_impl.py:1219). _postprocess then took the
+        # in-forward draft branch during an actor step -- the exact OOM the re-injection
+        # comment warns about. With k=1 every step is a draft step, which hid it; k>1
+        # exposed it on every step before the first draft step.
+        #
+        # extra_info does not survive to _update_actor (it is rebuilt by
+        # _compute_old_log_prob's kv_batch_put, which returns a fresh meta with empty
+        # extra_info), so the flag is stored on self and re-injected there.
+        self._eagle3_serial_flags = {'enable_draft_training': False}
+        batch.extra_info.update(self._eagle3_serial_flags)
+
+        # 4b. Open the collection gate only on draft steps.
         if train_draft:
-            # extra_info will be rebuilt by _compute_old_log_prob's kv_batch_put (returns fresh meta
-            # with empty extra_info), so flags set here won't survive to _update_actor. Store on self
-            # and re-inject in _update_actor.
-            self._eagle3_serial_flags = {'enable_draft_training': False}
-            batch.extra_info.update(self._eagle3_serial_flags)
             batch.extra_info["eagle3_collect_only"] = True
             batch.extra_info["global_steps"] = self.global_steps
             self._eagle3_collect_this_step = True

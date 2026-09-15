@@ -393,8 +393,8 @@ def _load_hf_draft_state(draft_path: str) -> dict:
 
 def _target_state(draft) -> dict:
     """Build {name: tensor} from params + buffers (avoids Megatron _get_extra_state)."""
-    st = {name: p for name, p in draft.named_parameters()}  # draft.named_parameters()采集所有可训练参数 例如: {"eagle_module.fc.weight": Tensor([8000,4096]), ...}
-    for name, buf in draft.named_buffers():   #draft.named_buffers():采集不可训练参数。# 例如: {"t2d": Tensor([32000]), "d2t": Tensor([151936])}
+    st = {name: p for name, p in draft.named_parameters()}  # trainable params
+    for name, buf in draft.named_buffers():                 # non-trainable, e.g. t2d / d2t
         if buf is not None:
             st[name] = buf
     return st

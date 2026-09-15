@@ -21,8 +21,8 @@ Relation to the in-forward path: ``eagle3_patch._eagle3_draft_forward_and_stash_
 stays exactly as it is and keeps serving parallel mode. It reads a live capture and
 recomputes the teacher through the policy's ``output_layer``, neither of which is
 available once the forward has been torn down. This module is the deferred
-counterpart, not a replacement -- deliberately additive, because that function is
-the single source of truth 优化14 consolidated after three rounds of drift, and
+counterpart, not a replacement -- deliberately additive, because that function was
+the single source of truth consolidated after three rounds of copy drift, and
 re-cutting it under a live parallel path is how that drift started.
 
 What is shared: the backward. ``eagle3_backward_step`` already drains the stashed

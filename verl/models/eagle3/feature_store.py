@@ -19,8 +19,7 @@ the policy's activations and gradients are gone. That handoff needs somewhere to
 park the features, and it must not be device memory: the whole point of deferring
 is to keep the draft's cost out of the policy's peak.
 
-So records land on the host (decision D2 in
-开发设计/串行训练/方案设计：SpeCo式采集与延后训练_v3.md §5).
+So records land on the host (decision D2 in the v3 collect/deferred-training design doc).
 
 Lifetime is one training step. EAGLE3 stashes hidden states rather than logits,
 and a stashed hidden is only meaningful against the ``lm_head`` version that
@@ -262,7 +261,8 @@ def collect_draft_features(
         if not bool(plan.collect_mask[batch_idx]):
             continue
         positions = plan.hidden_positions[batch_idx]
-        # +1：input_ids 要取 positions+1 处的 token（见下），所以边界多留一格。
+        # +1: input_ids must read the token at positions+1 (see below), so leave one
+        # extra slot at the boundary.
         if int(positions.max()) + 1 >= seq_len:
             raise IndexError(
                 f"[DRAFT-COLLECT] sample {batch_idx} wants token position {int(positions.max()) + 1} "
@@ -277,14 +277,14 @@ def collect_draft_features(
         pos_row = _row(position_ids, batch_idx)
         mask_row = _row(loss_mask, batch_idx)
 
-        # ---- EAGLE 对齐：token 相对 hidden 左移一位（P1-1 修复，2026-08-29）----
-        # 存储即对齐：记录行 i 存 (aux f[p_i], final f[p_i], token x[p_i + 1])，
-        # 与 vLLM 推理喂法（llm_base_proposer.py:1434）和并行路径
-        # （eagle3_patch._eagle3_draft_forward_and_stash_loss 的移位）一致，
-        # 训练侧（train_draft_from_store）直接喂、零特判。
-        # loss_mask 存【被预测 token x[p_i + 2]】的掩码（SpeCo base_trainer.py:2938
-        # 的 mask[2:2+L] 同款语义）；p_i + 2 可能越过序列末尾（窗口贴着 response
-        # 结尾时），越界行补 0 —— 该行本来就没有可训练目标。
+        # ---- EAGLE alignment: the token is shifted one position left of the hidden ----
+        # Storage IS the alignment: row i holds (aux f[p_i], final f[p_i], token x[p_i + 1]),
+        # matching how vLLM inference feeds the draft (llm_base_proposer.py:1434). The
+        # training side (train_draft_from_store) consumes it directly with no special-casing.
+        # loss_mask holds the mask of the *predicted* token x[p_i + 2] (same semantics as
+        # SpeCo base_trainer.py:2938's mask[2:2+L]); p_i + 2 can run past the end of the
+        # sequence when the window sits at the response tail, and such out-of-range rows
+        # are zero-filled -- they have no training target anyway.
         idx_tok = idx + 1
         mask_positions = (idx + 2).clamp(max=seq_len - 1)
         mask_oob = (idx + 2) > (seq_len - 1)
@@ -307,7 +307,7 @@ def collect_draft_features(
             # what verl-SpeCo stores (eagle3_trainer_backend.py:820-822), and the
             # draft uses it to offset RoPE so the window carries the phase range it
             # will meet at inference. Zeros would pin every window to position 0.
-            # 注意 +1 恰好也是移位后 token x[p_i+1] 的自然位置。
+            # Note: +1 is also exactly the natural position of the shifted token x[p_i+1].
             position_ids=(
                 pos_row.index_select(0, idx_tok.to(pos_row.device)).detach().to("cpu")
                 if pos_row is not None

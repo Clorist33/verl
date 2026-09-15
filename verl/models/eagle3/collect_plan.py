@@ -22,7 +22,7 @@ This is a line-for-line port of verl-SpeCo's
 (``verl_speco/trainer/speco_ray_trainer.py:938-1042``); the defaults below mirror
 ``verl_speco/config/speco_base.yaml:58-66``. Ported deliberately without
 deviation so the first run can be compared against a known-good reference --
-see 开发设计/串行训练/方案设计：SpeCo式采集与延后训练_v3.md §5 D1.
+see decision D1 in the v3 collect/deferred-training design doc.
 
 One intentional simplification: SpeCo buckets samples across a separate
 ``SpecoWorker`` replica group, so it carries an ``owner_rank`` per sample. Our

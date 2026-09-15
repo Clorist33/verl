@@ -24,63 +24,69 @@ __all__ = ["omega_conf_to_dataclass", "validate_config", "_validate_eagle3_seria
 
 
 def _validate_eagle3_serial_training_config(config: DictConfig) -> None:
-    """在训练启动前（worker初始化之前）验证 EAGLE3 串行训练配置
+    """Validate EAGLE3 draft-training config before any worker is initialized.
 
-    v3 语义（draft 搭 actor 步的车，不占独立 global step）：
-    - 每一步都是完整的 Actor 步；每 k 步（global_steps % k == 0）额外采集特征并训练一次 draft
-    - total_training_steps = actor_training_steps（不再是 v1/v2 的 actor + draft）
-    - draft_training_steps = actor_training_steps // k，是「draft 被训练的次数」而非步数
-    - 调度周期是 **k**（见 SerialTrainingScheduler.should_train_draft），不是 v1/v2 的 k+1
+    Semantics (v3: draft training rides along with actor steps, it does not own a
+    separate global step):
+    - Every step is a full actor step; every k steps (``global_steps % k == 0``)
+      features are additionally collected and the draft is trained once.
+    - ``total_training_steps == actor_training_steps`` (no longer actor + draft).
+    - ``draft_training_steps = actor_training_steps // k`` counts *draft training
+      events*, not steps.
+    - The schedule period is ``k`` (see ``SerialTrainingScheduler.should_train_draft``),
+      not the ``k + 1`` of the removed v1/v2 alternating-step design.
 
-    硬校验只有两条：actor_training_steps 必须设置、k 必须 >= 1。
-    整除性（actor_training_steps % k）只发 warning 不拦启动：v3 里不整除仅意味着
-    最后一个不完整周期少训一次 draft，没有任何正确性问题。
+    Only two hard checks: ``actor_training_steps`` must be set and ``k`` must be
+    >= 1. Divisibility (``actor_training_steps % k``) only warns: a remainder just
+    means the final partial cycle trains the draft one time fewer, which is not a
+    correctness problem.
 
     Args:
-        config: Hydra 配置对象
+        config: Hydra config object.
 
     Raises:
-        ValueError: 缺少 actor_training_steps 或 k < 1 时抛出
+        ValueError: ``actor_training_steps`` missing, or ``k < 1``.
     """
-    # 检查是否启用 draft 训练
+    # Skip everything when draft training is off.
     eagle3_config = config.algorithm.get('eagle3', {})
     if not eagle3_config.get('enable_train', False):
-        return  # draft 不训练，跳过验证
+        return
 
-    # 1. 获取配置参数
+    # 1. Read the parameters.
     actor_training_steps = config.trainer.get('actor_training_steps', None)
     k = eagle3_config.get('actor_steps_per_draft_step', 5)
 
-    # 2. 验证：必须设置 actor_training_steps
+    # 2. actor_training_steps is required.
     if actor_training_steps is None:
         raise ValueError(
-            "[Serial Training] draft 训练模式必须设置 'actor_training_steps' 参数。\n"
-            "示例配置：\n"
+            "[Serial Training] 'actor_training_steps' must be set when draft training is enabled.\n"
+            "Example:\n"
             "trainer:\n"
-            "  actor_training_steps: 100  # 总训练步数（v3 下每步都是 Actor 步）\n"
+            "  actor_training_steps: 100  # total steps; every step is an actor step\n"
             "algorithm:\n"
             "  eagle3:\n"
             "    enable_train: true\n"
-            "    actor_steps_per_draft_step: 5  # k=5，每 5 步额外训一次 draft"
+            "    actor_steps_per_draft_step: 5  # k=5: train draft once every 5 steps"
         )
 
-    # 3. 验证：k 必须是正整数（k<1 会让调度器的 global_steps % k 直接除零或永不触发）
+    # 3. k must be a positive integer (k<1 makes global_steps % k a division by zero
+    #    or a condition that never fires).
     k = int(k)
     if k < 1:
         raise ValueError(
-            f"[Serial Training] actor_steps_per_draft_step 必须 >= 1，当前为 {k}。"
+            f"[Serial Training] actor_steps_per_draft_step must be >= 1, got {k}."
         )
 
-    # 4. 计算推导参数（v3：total == actor，draft_training_steps 是训练次数）
+    # 4. Derived quantities: total == actor; draft_training_steps counts events.
     draft_training_steps = actor_training_steps // k
     total_training_steps = actor_training_steps
 
-    # 5. 整除性只提示不拦截：不整除仅让最后一个不完整周期少训一次 draft
+    # 5. Divisibility warns only -- a remainder costs one draft training event.
     if actor_training_steps % k != 0:
         logger.warning(
-            "[Serial Training] actor_training_steps (%d) 不是 k (%d) 的整数倍：最后 %d 步"
-            "构成一个不完整周期，其中不会触发 draft 训练。这不影响正确性；若希望周期对齐，"
-            "可将 actor_training_steps 调整为 %d 或 %d。",
+            "[Serial Training] actor_training_steps (%d) is not a multiple of k (%d): the "
+            "final %d step(s) form a partial cycle with no draft training. This is not a "
+            "correctness issue; adjust actor_training_steps to %d or %d to align cycles.",
             actor_training_steps,
             k,
             actor_training_steps % k,
@@ -88,15 +94,15 @@ def _validate_eagle3_serial_training_config(config: DictConfig) -> None:
             (actor_training_steps // k + 1) * k,
         )
 
-    # 6. 验证通过，输出日志
+    # 6. Report the validated config.
     logger.info("=" * 60)
     logger.info("[Serial Training] Configuration validated (before training):")
     logger.info(f"  actor_training_steps:       {actor_training_steps}")
     logger.info(f"  actor_steps_per_draft_step: {k}")
-    logger.info(f"  draft_training_steps:       {draft_training_steps} (draft 训练次数 = actor // k)")
-    logger.info(f"  total_training_steps:       {total_training_steps} (v3: 等于 actor_training_steps)")
+    logger.info(f"  draft_training_steps:       {draft_training_steps} (draft training events = actor // k)")
+    logger.info(f"  total_training_steps:       {total_training_steps} (equals actor_training_steps)")
     logger.info(f"  training_ratio:             Actor:{actor_training_steps} / Draft:{draft_training_steps} = {k}:1")
-    logger.info(f"  period (k):                 每 {k} 步额外训练一次 draft")
+    logger.info(f"  period (k):                 train draft once every {k} step(s)")
     logger.info("=" * 60)
 
 
@@ -163,7 +169,7 @@ def validate_config(
         use_reference_policy (bool): is ref policy needed
         use_critic (bool): is critic needed
     """
-    # === EAGLE3 串行训练参数验证（在任何worker初始化前进行）===
+    # === EAGLE3 draft-training validation, before any worker is initialized ===
     _validate_eagle3_serial_training_config(config)
 
     # number of GPUs total

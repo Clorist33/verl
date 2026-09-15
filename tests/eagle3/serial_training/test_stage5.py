@@ -11,6 +11,9 @@ Stage 5 目标：实现 Draft loss 聚合逻辑，使串行训练能够正确计
 5. 标志读取机制验证
 """
 
+import pytest
+pytestmark = pytest.mark.skip(reason="v3 removed train_draft_only flag; postprocess_routing.py replaces stage3/4/5")
+
 import sys
 import inspect
 from pathlib import Path

@@ -15,7 +15,7 @@
 
 The draft is ``MegatronEagle3DraftModel`` (``draft_megatron.py``): a MegatronModule
 whose TransformerBlock is TP-sharded like the policy. No modelopt dependency.
-See eagle3_开发方案设计5.0.html / verl_eagle3.md.
+See the EAGLE3 design docs (development notes / verl_eagle3.md).
 
 Deliberately no eager model imports here: ``draft_megatron`` needs ``megatron.core``,
 and importing it from this ``__init__`` would make ``import verl.models.eagle3`` a

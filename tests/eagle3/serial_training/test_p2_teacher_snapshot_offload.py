@@ -184,7 +184,8 @@ def test_refresh_is_not_called_bare(refresh_name):
     src = inspect.getsource(engine_workers.ActorRolloutRefWorker.snapshot_draft_teacher)
     mode_start = src.index("with engine.eval_mode()")
     refresh = src.index(f"{refresh_name}(", mode_start)
-    mode_end = src.index("return None", refresh)
+    # v3: snapshot_draft_teacher 返回 _empty_dispatch_output() 而不是 None
+    mode_end = src.index("return _empty_dispatch_output()", refresh)
     assert mode_start < refresh < mode_end
 
 
