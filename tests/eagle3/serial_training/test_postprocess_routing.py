@@ -90,14 +90,33 @@ def test_draft_training_disabled_routes_to_actor_only():
     assert out == "actor-logits"
 
 
-def test_default_path_is_inlined_and_returns_policy_logits():
-    """两个标志都缺省时走内联的默认路径（policy logits + 条件 draft）。
+def test_missing_flag_raises_instead_of_guessing_a_mode():
+    """标志没挂上必须报错，不能默认成任何一种模式。
 
-    这条钉的是"默认不再委托给任何分支方法"：并行训练方法已删除，默认路径的代码
-    直接写在路由函数里。非末段流水级（post_process=False）直接透传 hidden_states。
+    forward_step 无条件挂这个标志（函数体顶层，早于模型前向），patch 又只在
+    enable_train=True 时安装，所以走到路由时标志必然存在。缺失只可能是管道断了。
+
+    过去这里读的是 getattr(..., True)，缺失时会落到 in-forward draft 分支：actor 步
+    白跑一次 draft 前向、显存翻倍。改成 False 也只是换一种静默失败（draft 整轮不训、
+    指标恒空）。两种猜测都会掩盖真正发生的事，所以现在直接抛。
     """
-    out, calls = _route()
-    assert calls == [], f"默认路径不该调用分支方法，实际 {calls}"
+    with pytest.raises(RuntimeError, match="_eagle3_enable_draft_training is missing"):
+        _route()   # 不挂任何标志
+
+    # collect_only 也不能绕过这个检查：标志读取在分支判断之前
+    with pytest.raises(RuntimeError, match="_eagle3_enable_draft_training is missing"):
+        _route(_eagle3_collect_only=True)
+
+
+def test_in_forward_draft_path_is_reachable_only_when_flag_is_true():
+    """标志显式为 True 才走 in-forward draft 路径（v3 下 trainer 不会这么传）。
+
+    这条钉住第三条分支的入口条件：必须是显式的 True，不是"读不到"。
+    post_process=False 时该路径在算 logits 前就透传 hidden_states 返回，
+    所以这里不需要真的跑前向。
+    """
+    out, calls = _route(_eagle3_enable_draft_training=True)
+    assert calls == [], f"该路径是内联的，不该委托给分支方法，实际 {calls}"
     assert out == _HIDDEN
 
 
@@ -113,7 +132,7 @@ def test_train_draft_only_no_longer_affects_routing():
     _, calls = _route(_eagle3_train_draft_only=True, _eagle3_enable_draft_training=False)
     assert calls == ["actor_only"]
 
-    out, calls = _route(_eagle3_train_draft_only=True)
+    out, calls = _route(_eagle3_train_draft_only=True, _eagle3_enable_draft_training=True)
     assert calls == []
     assert out == _HIDDEN
 

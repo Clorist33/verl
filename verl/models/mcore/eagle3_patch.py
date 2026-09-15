@@ -263,19 +263,35 @@ def _megatron_gptmodel_postprocess_eagle3(
        draft untouched;
     3. otherwise -> policy logits plus an in-forward draft pass (forward + loss + stash).
 
-    Branch 3 should be unreachable in v3: the draft is trained by
-    ``update_draft_deferred`` after ``update_actor``, and the trainer sets
-    ``enable_draft_training=False`` on every step (trainer_base ``_step_once`` step 4a).
-    It stays reachable only because the flag is read with ``getattr(..., True)``, so a
-    forward where ``forward_step`` never attached the flag falls through to it and runs a
-    draft forward mid actor-step. That is a flag-plumbing bug, not a supported mode -- the
-    likely symptom is OOM.
+    Branch 3 is unreachable in v3: the draft is trained by ``update_draft_deferred``
+    after ``update_actor``, and the trainer sets ``enable_draft_training=False`` on every
+    step (trainer_base ``_step_once`` step 4a). It is kept because it is the in-forward
+    training path itself -- the code the deferred path reuses for forward + loss + stash.
+
+    A missing ``_eagle3_enable_draft_training`` raises instead of defaulting: see the
+    comment on the read below.
     """
-    # Read the flag that transformer_impl.forward_step attached to the model instance
-    # (see _eagle3_enable_draft_training). It deliberately does NOT come from
-    # extra_block_kwargs: those are decoder-layer kwargs, a dict that never carries these
-    # custom flags, so getattr would always miss and mode selection would fail silently.
-    enable_draft_training = getattr(self, "_eagle3_enable_draft_training", True)
+    # Read the flag that transformer_impl.forward_step attached to the model instance.
+    # It deliberately does NOT come from extra_block_kwargs: those are decoder-layer
+    # kwargs, a dict that never carries these custom flags, so reading it there would
+    # always miss and mode selection would fail silently.
+    #
+    # A missing attribute is a hard error, not a defaultable condition. forward_step
+    # attaches it unconditionally (transformer_impl.py, function body top level) before
+    # the model forward runs, and the patch itself is only installed when
+    # enable_train=True -- so every forward that reaches here must have it. Defaulting
+    # instead would pick a mode by guess: True silently runs a draft forward mid
+    # actor-step (OOM), False silently skips draft training for the whole run. Both hide
+    # the plumbing break that actually happened.
+    if not hasattr(self, "_eagle3_enable_draft_training"):
+        raise RuntimeError(
+            "eagle3: _eagle3_enable_draft_training is missing on the model instance. "
+            "transformer_impl.forward_step must attach it before every forward; reaching "
+            "_postprocess without it means the flag plumbing is broken (the trainer's "
+            "_eagle3_serial_flags never made it into the batch, or forward_step was "
+            "bypassed). Refusing to guess a training mode."
+        )
+    enable_draft_training = self._eagle3_enable_draft_training
 
     if getattr(self, "_eagle3_collect_only", False):
         # Deferred training: collect features only. This runs on the compute_log_prob
