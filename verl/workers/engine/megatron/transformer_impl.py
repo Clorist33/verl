@@ -1215,9 +1215,31 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # forward 签名不会把它透传下去（extra_block_kwargs 是 decoder 层的
         # kwargs，不含这些自定义标志）。这里直接挂到 unwrapped model 上，
         # 由 _megatron_gptmodel_postprocess_eagle3 从 self 读取。
-        unwrapped_model._eagle3_enable_draft_training = tu.get_non_tensor_data(
-            batch, key="enable_draft_training", default=True
-        )
+        #
+        # 只在 eagle3 训练已启用时挂，也只在那时要求 batch 里必须带这个键：
+        # _postprocess 的 patch 与 self._eagle3 一同安装（本文件 :465），所以只有
+        # 那种情况下才有消费者。forward_step 是所有前向的公共路径（infer_batch /
+        # train_batch / ref policy / validation 都经过），非 eagle3 训练的 batch 本来
+        # 就不带这个键，无条件要求会打断它们。
+        #
+        # 键缺失时报错而不是默认取值：默认 True 会让 actor 步白跑一次 draft 前向
+        # （显存翻倍，OOM），默认 False 会让 draft 整轮不训、指标恒空。两者都掩盖
+        # 真正发生的事——extra_info 跨进程传递、且被 kv_batch_put 整体重建过一次，
+        # 链路上任何一环丢键都该立刻暴露。
+        _e3 = getattr(self, "_eagle3", None)
+        if _e3 is not None and _e3.enabled:
+            # 用哨兵区分"键不存在"和"键存在且为 False"——tensordict_utils 没有 has_* 接口。
+            _MISSING = object()
+            _flag = tu.get_non_tensor_data(batch, key="enable_draft_training", default=_MISSING)
+            if _flag is _MISSING:
+                raise RuntimeError(
+                    "eagle3: batch is missing 'enable_draft_training'. The trainer sets it "
+                    "unconditionally in _step_once (step 4a) and re-injects it in "
+                    "_update_actor, because kv_batch_put rebuilds extra_info. Reaching "
+                    "forward_step without it means the key was dropped somewhere on that "
+                    "path. Refusing to guess a training mode."
+                )
+            unwrapped_model._eagle3_enable_draft_training = _flag
 
         # === EAGLE3 v3 延后训练：采集模式 ===
         # 只在 compute_log_prob 那次前向上打开。打开时 _postprocess 走
@@ -1225,7 +1247,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
         # update_actor 之后的 train_draft_from_store 完成。
         # store 与采集配置挂在 engine 的 _eagle3 上，这里转挂到模型实例，
         # 因为 _postprocess 只能从 self 读。
-        _e3 = getattr(self, "_eagle3", None)
         _collect_only = tu.get_non_tensor_data(batch, key="eagle3_collect_only", default=False)
         unwrapped_model._eagle3_collect_only = bool(_collect_only and _e3 is not None and _e3.enabled)
         if unwrapped_model._eagle3_collect_only:
