@@ -37,7 +37,7 @@ mtp_params=(
   actor_rollout_ref.model.mtp.speculative_num_draft_tokens=5
 )
 
-# Fully async 分离架构专用参数
+# Settings for disaggregated fully asynchronous training.
 rollout_mode="async"
 return_raw_chat="True"
 

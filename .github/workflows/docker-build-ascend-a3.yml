@@ -17,7 +17,7 @@ env:
 
 jobs:
   # ============================================================
-  # 第一阶段：分架构构建并推送 digest（main 镜像）
+  # Build and push per-architecture digests for the main image.
   # ============================================================
   build-push-digest:
     name: build-${{ matrix.tag }}
@@ -120,7 +120,7 @@ jobs:
           retention-days: 1
 
   # ============================================================
-  # 第一阶段（v0.8.0）：分架构构建并推送 digest
+  # Build and push per-architecture digests for v0.8.0.
   # ============================================================
   build-push-digest-v080:
     name: build-v0.8.0-${{ matrix.tag }}
@@ -204,7 +204,7 @@ jobs:
           retention-days: 1
 
   # ============================================================
-  # 第二阶段：合并多架构 manifest（main 镜像）
+  # Combine per-architecture digests into the main manifest.
   # ============================================================
   merge-image:
     name: merge
@@ -239,7 +239,7 @@ jobs:
             $DIGESTS
 
   # ============================================================
-  # 第二阶段（v0.8.0）：合并多架构 manifest
+  # Combine per-architecture digests into the v0.8.0 manifest.
   # ============================================================
   merge-image-v080:
     name: merge-v0.8.0

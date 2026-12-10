@@ -45,7 +45,6 @@ if torch.version.hip is not None:
 # https://github.com/NVIDIA/Megatron-LM/blob/core_v0.18.0/skills/mcore-run-on-slurm/SKILL.md#cuda_device_max_connections
 _is_hopper_or_ampere = (_major or 0) in (8, 9)
 
-
 def _uses_megatron(config) -> bool:
     """Return True if any trainable engine in the config uses the Megatron strategy."""
     if config is None:
@@ -56,7 +55,6 @@ def _uses_megatron(config) -> bool:
         if OmegaConf.select(config, key, default=None) == "megatron":
             return True
     return False
-
 
 def _uses_mindspeed(config) -> bool:
     """Return True if any trainable engine in the config uses the mindspeed strategy."""
@@ -69,15 +67,10 @@ def _uses_mindspeed(config) -> bool:
             return True
     return False
 
-
 PPO_RAY_RUNTIME_ENV = {
     "env_vars": {
         "TOKENIZERS_PARALLELISM": "true",
         "NCCL_DEBUG": "WARN",
-        # 允许外部覆盖：runtime_env 会盖掉 worker 进程里已有的同名环境变量，写死 WARN
-        # 时在启动脚本里 export INFO 是无效的。而 vLLM 的 "GPU KV cache size" 和
-        # "Maximum concurrency" 都是 INFO 级日志 —— 排查投机解码是否压低了 decode
-        # 并发度，必须靠这两行。默认仍是 WARN，不改变现有行为。
         "VLLM_LOGGING_LEVEL": os.environ.get("VLLM_LOGGING_LEVEL", "WARN"),
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "true",
         # TODO: disable compile cache due to cache corruption issue
@@ -92,7 +85,6 @@ PPO_RAY_RUNTIME_ENV = {
         **_rocm_ray_env,
     },
 }
-
 
 def get_ppo_ray_runtime_env(config=None):
     """

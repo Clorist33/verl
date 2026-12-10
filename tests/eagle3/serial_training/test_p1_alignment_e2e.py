@@ -11,21 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""P1-1 end-to-end alignment regression against the real initial draft ckpt.
-
-Guards the (token, hidden) pairing through the ACTUAL v3 collection path:
-collect_draft_features -> DraftFeatureRecord -> stack_records -> draft forward
--> FrozenTeacherHead -> compute_draft_loss. The initial ckpt was trained with
-the EAGLE pairing (f[p], x[p+1]); if any link in our chain regresses to the old
-(f[p], x[p]) pairing, the loss here jumps from <1.5 to ~9 (measured:
-0.87 vs 9.28, see 开发过程记录/串行训练/串行版本2/P1-1对齐核实结论-20260829.md).
-
-Heavy (loads Qwen3-8B): opt-in via
-  EAGLE3_ALIGNMENT_E2E=1 ASCEND_RT_VISIBLE_DEVICES=<free> TORCHDYNAMO_DISABLE=1 \
-  python3 -m pytest tests/eagle3/serial_training/test_p1_alignment_e2e.py -q
-(TORCHDYNAMO_DISABLE is required: the SpeCo draft model's @torch.compile RMSNorm
-triggers a triton-on-NPU vector core exception on this machine.)
-"""
+'Verify token and hidden-state alignment.'
 
 import os
 import sys
@@ -42,7 +28,6 @@ pytestmark = pytest.mark.skipif(
     reason="opt-in e2e test: set EAGLE3_ALIGNMENT_E2E=1 with model paths available",
 )
 
-
 def _device():
     try:
         import torch_npu  # noqa: F401
@@ -52,7 +37,6 @@ def _device():
     except ImportError:
         pass
     return "cuda:0" if torch.cuda.is_available() else "cpu"
-
 
 def test_collection_pipeline_matches_ckpt_alignment():
     sys.path.insert(0, "/home/t00972278/verl-SpeCo")
@@ -152,11 +136,6 @@ def test_collection_pipeline_matches_ckpt_alignment():
         )
 
     good_loss, bad_loss = float(good["loss"]), float(bad["loss"])
-    print(f"\n[alignment-e2e] pipeline loss={good_loss:.4f}  old-pairing loss={bad_loss:.4f}")
-    # 量纲说明（2026-08-29 实测）：整条序列喂 draft 时正确配对 loss=0.87；窗口式
-    # 采集只含 response 行、draft 注意力看不到 prompt 段（SpeCo 窗口设计固有近似，
-    # 推理时 draft 是能看到全前缀的），loss 抬到 ~2.7。配对回归（退回 (f[p],x[p])）
-    # 的量级是 ~8-9，与窗口效应（~2.7）间隔清晰，故主断言用相对差，绝对界放宽。
     assert bad_loss - good_loss > 3.0, (
         f"pipeline pairing (loss {good_loss:.4f}) no longer clearly beats the old "
         f"(f[p], x[p]) pairing (loss {bad_loss:.4f}) -- the (token, hidden) pairing "

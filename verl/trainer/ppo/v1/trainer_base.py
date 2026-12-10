@@ -95,16 +95,13 @@ from verl.workers.rollout.llm_server import LLMServerClient, LLMServerManager
 from verl.workers.utils.losses import value_loss
 from verl.workers.utils.padding import response_from_nested, response_to_nested
 
-
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     params["top_p"] = 1.0
     params["top_k"] = -1
     params["temperature"] = 0
 
-
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
-
 
 def _tq_supports_checkpoint() -> bool:
     """Whether the installed TransferQueue can snapshot/restore its state for checkpoint consistency."""
@@ -117,7 +114,6 @@ def _tq_supports_checkpoint() -> bool:
         and callable(getattr(tq, "save_checkpoint", None))
         and callable(getattr(tq, "load_checkpoint", None))
     )
-
 
 class PPOTrainer(ABC):
     """Base class for PPO trainer.
@@ -318,7 +314,6 @@ class PPOTrainer(ABC):
         # actor_rollout_wg is a RayWorkerGroup representing the worker pool; calling its methods broadcasts to all workers.
         self.actor_rollout_wg.init_model()
 
-
         logger.info("actor and ref model engine initialized")
 
         # if ref_in_actor is True, the reference policy will be actor without lora applied
@@ -400,7 +395,6 @@ class PPOTrainer(ABC):
         """
         self.agent_loop_manager = agent_loop_manager
 
-        # === 初始化训练配置和计数器（无条件，draft 关闭时使用默认值）===
         eagle3_config = self.config.algorithm.get('eagle3', {})
         self.eagle3_enabled = eagle3_config.get('enable_train', False)
         self._initialize_serial_training_config()
@@ -606,7 +600,6 @@ class PPOTrainer(ABC):
         metrics.update(metrics_aggregator.get_aggregated_metrics())
         return KVBatchMeta(partition_id=combined_partition_id, keys=combined_keys, tags=combined_tags)
 
-
     def _initialize_serial_training_config(self):
         """Initialize training config and counters (uses defaults when draft training is disabled)."""
         eagle3_config = self.config.algorithm.get('eagle3', {})
@@ -635,8 +628,6 @@ class PPOTrainer(ABC):
         logger.info(f"  total_training_steps:       {self.total_training_steps}")
         logger.info("=" * 60)
 
-
-        # 5. 日志输出
         # period = k + 1
         # num_cycles = total_training_steps // period
         # logger.info("=" * 60)
@@ -651,7 +642,7 @@ class PPOTrainer(ABC):
         # logger.info("=" * 60)
 
     def _step_once(self, metrics: dict, timing_raw: dict, sample_batch_size: int) -> KVBatchMeta:
-        """统一的训练流程：draft 训练时额外采集特征并延后训练"""
+        """Run one PPO step, with optional EAGLE3 collection and deferred training."""
         # 1. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
@@ -703,21 +694,7 @@ class PPOTrainer(ABC):
                 logger.info(f"[Serial Training] Initialized scheduler with k={k}")
             train_draft = self._serial_scheduler.should_train_draft(self.global_steps)
 
-        # 4a. The draft is NEVER trained inside the policy forward -- v3 trains it in
-        # update_draft_deferred, after update_actor. So this flag is False on EVERY step,
-        # not just draft steps, and must be set unconditionally.
-        #
-        # Setting it only under `if train_draft` was a real bug: on a non-draft step the
-        # attribute did not exist yet, `_update_actor`'s `hasattr` guard skipped the
-        # re-injection, and worker-side forward_step fell back to its default
-        # enable_draft_training=True (transformer_impl.py:1219). _postprocess then took the
-        # in-forward draft branch during an actor step -- the exact OOM the re-injection
-        # comment warns about. With k=1 every step is a draft step, which hid it; k>1
-        # exposed it on every step before the first draft step.
-        #
-        # extra_info does not survive to _update_actor (it is rebuilt by
-        # _compute_old_log_prob's kv_batch_put, which returns a fresh meta with empty
-        # extra_info), so the flag is stored on self and re-injected there.
+        # Draft training is deferred; never run it inside the policy forward.
         self._eagle3_serial_flags = {'enable_draft_training': False}
         batch.extra_info.update(self._eagle3_serial_flags)
 
@@ -755,12 +732,7 @@ class PPOTrainer(ABC):
             with marked_timer("update_critic", timing_raw, color="pink"):
                 batch = self._update_critic(batch, metrics=metrics)
 
-        # 6. Snapshot draft teacher weights BEFORE update_actor
-        # The hidden states we're training on were captured during compute_log_prob above, which ran
-        # BEFORE any mini-batch updates this step. The teacher is rebuilt as lm_head @ stashed_hidden,
-        # so the head must come from the same weights as the body. Snapshotting after update_actor
-        # composes a post-update head with a pre-update hidden -- a pairing that never existed as a
-        # model. SpeCo pins the same ordering (sync at :1891 ahead of update at :1895).
+        # Match the teacher and draft embedding to the pre-update policy.
         if train_draft:
             with marked_timer("draft_teacher_snapshot", timing_raw, color="purple"):
                 self.actor_rollout_wg.snapshot_draft_teacher(batch)
@@ -773,41 +745,32 @@ class PPOTrainer(ABC):
         # 8. Increment actor step counter (always)
         self.actor_steps += 1
 
-        # 9. Deferred draft training AFTER update_actor (policy activations & grads released)
-        # This is what v1/v2 bought with an entire extra rollout -- v3 gets it by stashing features
-        # during compute_log_prob and training here, after the policy is done with the step.
+        # Train after the actor releases its activations and gradients.
         if train_draft:
             with marked_timer("update_draft", timing_raw, color="purple"):
                 self._update_draft_deferred(batch, metrics=metrics)
             self.draft_steps += 1
-            logger.info(f"[Serial Training] Global Step {self.global_steps}: "
-                        f"Draft step {self.draft_steps}/{self.draft_training_steps} 完成")
+            logger.info(
+                "[Serial Training] Global step %d: draft event %d/%d completed",
+                self.global_steps, self.draft_steps, self.draft_training_steps,
+            )
 
         return batch
 
     def _update_draft_deferred(self, batch: KVBatchMeta, metrics: dict) -> None:
-        """v3：用本步采集的特征训练 draft（在 update_actor 之后调用）。
-
-        不跑任何 policy 前向：teacher 由冻结的 lm_head 副本从已采集的 hidden 重建。
-        """
+        """Train the draft from this step's features after the actor update."""
         output = self.actor_rollout_wg.update_draft_deferred(batch)
 
         if output is None:
             logger.warning(
-                "[Serial Training] Step %s: 本步应训 draft，但 worker 没有返回指标。"
-                "可能是没有样本通过采集计划的长度门（response 长度不足），"
-                "或采集根本没有触发。",
+                "[Serial Training] Step %s returned no draft metrics; "
+                "collection was empty or did not run.",
                 self.global_steps,
             )
-            # [20260908] 同样不再补 0：塞进去的 0 会和真实 loss 画在同一条曲线上，
-            # 反而掩盖走势。"应训却失败"这件事由上面的 logger.warning 报告，不进指标。
             return
 
         from verl.utils.metric import reduce_metrics
 
-        # 与 _update_actor:2024-2027 一致：rename 之后必须 reduce_metrics，
-        # 否则值仍是 list，aggregate_logger.py:30 的 isinstance(v, numbers.Number)
-        # 会把它静默丢弃，TensorBoard 的 add_scalar 则会抛异常。
         metrics.update(reduce_metrics(rename_dict(output["metrics"], "draft/")))
 
     # ------------------------------ abstract methods ------------------------------
@@ -1734,7 +1697,7 @@ class PPOTrainer(ABC):
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
             }
         )
-        output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)    # RPC ─► 跳到/verl/verl/workers/engine_workers.py:compute_log_prob()
+        output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
         assert len(output) == len(batch)
 
         fields = ["entropy", "log_probs", "response_mask"]
@@ -1936,10 +1899,7 @@ class PPOTrainer(ABC):
         }
         batch.extra_info.update(extra_info)
 
-        # === EAGLE3 串行训练：重新注入标志 ===
-        # extra_info 在 _compute_old_log_prob → tq.kv_batch_put 处被整体重建，
-        # 串行标志已丢失。必须在调用 worker 前补回，否则 forward_step 读到默认值
-        # enable_draft_training=True，Actor 步仍会跑 draft 前向导致 OOM。
+        # TransferQueue rebuilds extra_info, so restore the forward-mode flag.
         if hasattr(self, '_eagle3_serial_flags'):
             batch.extra_info.update(self._eagle3_serial_flags)
 
@@ -2008,10 +1968,8 @@ class PPOTrainer(ABC):
                 spec_drafts = [extra_field["spec_num_draft_tokens"] for extra_field in extra_fields]
                 spec_accepts = [extra_field["spec_num_accepted_tokens"] for extra_field in extra_fields]
                 spec_verifies = [extra_field["spec_num_verify_steps"] for extra_field in extra_fields]
-                logger.warning("-" * 50)
-                logger.warning("DRAFT-ROLLOUT: spec stats extracted, num_samples=%d, first_draft=%s",
+                logger.debug("Spec stats: samples=%d, first_draft=%s",
                                len(spec_drafts), spec_drafts[0] if spec_drafts else None)
-                logger.warning("-" * 50)
 
         data = data.to_padded_tensor()
         data["token_level_scores"] = data["rm_scores"]
@@ -2050,7 +2008,6 @@ class PPOTrainer(ABC):
             }
         )
 
-        # === 训练进度 metrics（无条件记录，draft 不训练时 draft_steps 为 0）===
         metrics.update({
             "training/global_steps": self.global_steps,
             "training/actor_steps": self.actor_steps,
@@ -2129,49 +2086,23 @@ class PPOTrainer(ABC):
             }
         )
 
-
 TRAINER_REGISTRY: dict[str, type[PPOTrainer]] = {}
 
-
 class SerialTrainingScheduler:
-    # """串行训练调度器：决定每个 step 训练 Actor 还是 Draft
-
-    # 【调度策略】每 k 个 Actor step 后，训练 1 个 Draft step
-    # - step 1, 2, ..., k: Actor
-    # - step k+1: Draft
-    # - step k+2, k+3, ..., 2k+1: Actor
-    # - step 2k+2: Draft
-    # - ...
-
-    # 示例（k=5）：
-    # - step 1,2,3,4,5 → Actor
-    # - step 6 → Draft
-    # - step 7,8,9,10,11 → Actor
-    # - step 12 → Draft
-    # """
     def __init__(self, k: int = 5):
         """
         Args:
-            k: Actor 训练步数与 Draft 训练步数的比例（k:1）
+            k: Number of actor steps between draft-training events.
         """
         self.k = k
 
     def should_train_actor(self, global_steps: int) -> bool:
-        """v3：每一步都训练 Actor。
-
-        v1/v2 让 Actor 步和 Draft 步交替，于是 Draft 步在 trainer_base.py:790
-        白跑一次 rollout（实测占该步 89% 时间）。v3 取消交替：draft 改为搭车，
-        所以这里恒为 True，保留方法只是为了不破坏既有调用方。
-        """
+        """Train the actor on every global step."""
         return True
 
     def should_train_draft(self, global_steps: int) -> bool:
-        """本步是否要采集特征并训练 draft（每 k 步一次）。
-
-        周期是 k 而不是 v1/v2 的 k+1 —— 少掉的那一步正是被取消的独立 Draft 步。
-        """
+        """Return whether this global step triggers draft training."""
         return self.k > 0 and (global_steps % self.k) == 0
-
 
 def register_trainer(name: str):
     """Class decorator that registers a :class:`PPOTrainer` subclass under ``name``."""
@@ -2189,7 +2120,6 @@ def register_trainer(name: str):
         return cls
 
     return decorator
-
 
 def get_trainer_cls(name: str) -> type[PPOTrainer]:
     """Return the :class:`PPOTrainer` subclass registered under ``name``."""

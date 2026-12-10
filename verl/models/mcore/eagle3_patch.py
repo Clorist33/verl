@@ -53,11 +53,9 @@ except ImportError:  # pragma: no cover
     except ImportError:
         unwrap_model = None
 
-
 class _NeverRaised(Exception):
     """Placeholder exception used when torch has no OutOfMemoryError, so the except
     clause stays syntactically valid and can never match."""
-
 
 # ---- OOM detection (shared by both draft exception handlers) ----
 # torch.OutOfMemoryError exists from torch 2.x, and torch_npu's NPU OOM raises the same
@@ -73,7 +71,6 @@ _OOM_ERRORS: tuple = tuple(
 if not _OOM_ERRORS:  # pragma: no cover - fallback for very old torch; handled by the generic branch
     _OOM_ERRORS = (_NeverRaised,)
 
-
 def _eagle3_empty_cache() -> None:
     """Release fragmented NPU/CUDA memory so OOM does not spill into the policy path.
     Never raises."""
@@ -85,11 +82,9 @@ def _eagle3_empty_cache() -> None:
     except Exception as cache_err:
         logger.warning("eagle3_patch: empty_cache() failed: %r", cache_err)
 
-
 def _eagle3_strict_draft() -> bool:
     """EAGLE3_STRICT_DRAFT=1 makes draft failures raise instead of being swallowed."""
     return os.getenv("EAGLE3_STRICT_DRAFT", "0") == "1"
-
 
 def _get_patching_model(model: torch.nn.Module):
     """Unwrap to the GPTModel that owns ``_postprocess`` (mirrors mtp_patch)."""
@@ -102,8 +97,6 @@ def _get_patching_model(model: torch.nn.Module):
         return m
     logger.warning("eagle3_patch: %s is not a supported model for _postprocess patch", type(model).__name__)
     return None
-
-# ======================================== draft forward entry point ========================================
 def patch_eagle3_postprocess(
     model: torch.nn.Module,
     draft_module: torch.nn.Module,
@@ -119,7 +112,6 @@ def patch_eagle3_postprocess(
     m = _get_patching_model(model)
     if m is None:
         return
-
 
     # Wrap the draft in a single-element list so nn.Module.__setattr__ does NOT
     # auto-register it as a submodule. If it were a submodule, its params would
@@ -146,8 +138,7 @@ def patch_eagle3_postprocess(
     m._eagle3_collect_features_step = _eagle3_collect_features_step.__get__(m, m.__class__)
     m._eagle3_actor_only_step = _eagle3_actor_only_step.__get__(m, m.__class__)
 
-    logger.warning("DRAFT-TRAIN: _postprocess hook registered on GPTModel, ttt_length=%d", ttt_length)
-
+    logger.debug("DRAFT-TRAIN: _postprocess hook registered on GPTModel, ttt_length=%d", ttt_length)
 
 def unpatch_eagle3_postprocess(model: torch.nn.Module):
     """Restore the original ``_postprocess`` and drop every attached ``_eagle3_*``
@@ -165,8 +156,6 @@ def unpatch_eagle3_postprocess(model: torch.nn.Module):
                  "_eagle3_collect_config"):
         if hasattr(m, attr):
             delattr(m, attr)
-
-# ======================================== draft-loss entry point ========================================
 def stash_draft_loss(model: torch.nn.Module, loss: torch.Tensor) -> bool:
     """Stash one draft loss for ``drain_draft_losses`` to collect. Returns success.
 
@@ -192,7 +181,6 @@ def stash_draft_loss(model: torch.nn.Module, loss: torch.Tensor) -> bool:
     m._eagle3_draft_losses.append(loss)
     return True
 
-
 def drain_draft_losses(model: torch.nn.Module) -> List[torch.Tensor]:
     """Pop all stashed per-microbatch draft losses (engine calls after forward)."""
     m = _get_patching_model(model)
@@ -202,14 +190,12 @@ def drain_draft_losses(model: torch.nn.Module) -> List[torch.Tensor]:
     m._eagle3_draft_losses = []
     return losses
 
-
 def peek_draft_losses(model: torch.nn.Module) -> List[torch.Tensor]:
     """Read stashed draft losses without clearing (for logging/inspection)."""
     m = _get_patching_model(model)
     if m is None or not hasattr(m, "_eagle3_draft_losses"):
         return []
     return list(m._eagle3_draft_losses)
-
 
 def _eagle3_tp_world_size() -> int:
     """Tensor-model-parallel world size, or 1 if Megatron mpu is unavailable.
@@ -226,7 +212,6 @@ def _eagle3_tp_world_size() -> int:
         return mpu.get_tensor_model_parallel_world_size()
     except Exception:
         return 1
-
 
 def _megatron_gptmodel_postprocess_eagle3(
     self,
@@ -305,7 +290,6 @@ def _megatron_gptmodel_postprocess_eagle3(
         return self._eagle3_actor_only_step(
             hidden_states, runtime_gather_output
         )
-    # === Default path: policy logits, returned to the caller for the policy loss,
     # with the draft forward folded in when the gating below opens. ===
     output_weight = None
     if self.share_embeddings_and_output_weights:
@@ -334,7 +318,7 @@ def _megatron_gptmodel_postprocess_eagle3(
         self._eagle3_gate_logged_modes = _gate_seen
     if bool(self.training) not in _gate_seen:
         _gate_seen.add(bool(self.training))
-        logger.warning(
+        logger.debug(
             "eagle3_patch: draft-gate check [training=%s] -> draft=%s capture=%s loss_mask=%s",
             bool(self.training), draft is not None, capture is not None, loss_mask is not None,
         )
@@ -396,7 +380,6 @@ def _megatron_gptmodel_postprocess_eagle3(
 
     return logits
 
-
 def _eagle3_actor_only_step(self, hidden_states, runtime_gather_output):
     """Actor training step: policy logits only, draft disabled."""
     output_weight = None
@@ -412,7 +395,6 @@ def _eagle3_actor_only_step(self, hidden_states, runtime_gather_output):
         logits = logits.transpose(0, 1).contiguous()  # [s b v] -> [b s v]
 
     return logits
-
 
 def _eagle3_draft_forward_and_stash_loss(
     self,
@@ -516,10 +498,8 @@ def _eagle3_draft_forward_and_stash_loss(
 
     # teacher detach happens inside the loss fn.
     t2d = draft.t2d
-    logger.warning("-" * 50)
-    logger.warning("DRAFT-TRAIN: hook triggered, captured hidden_states shape=%s, calling compute_draft_loss",
+    logger.debug("Draft hook captured hidden shape=%s",
                    aux_hidden.shape if aux_hidden is not None else None)
-    logger.warning("-" * 50)
     loss_out = compute_draft_loss(
         student_logits_per_step=draft_out["logits"],
         teacher_logits=teacher_logits,
@@ -533,7 +513,6 @@ def _eagle3_draft_forward_and_stash_loss(
         self._eagle3_draft_losses = []
     self._eagle3_draft_losses.append(loss_out["loss"])
     return loss_out
-
 
 def lens_from_loss_mask(loss_mask: torch.Tensor):
     """Derive per-sample ``(prompt_len, response_len)`` from a ``(B, S)`` loss mask.
@@ -591,7 +570,6 @@ def lens_from_loss_mask(loss_mask: torch.Tensor):
             break  # warn once per postprocess call, not per sample
 
     return prompt_lens.cpu(), response_lens.cpu()
-
 
 def _eagle3_collect_features_step(
     self,
@@ -699,5 +677,3 @@ def _eagle3_collect_features_step(
             capture.clear()
 
     return logits
-
-

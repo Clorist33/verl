@@ -42,7 +42,6 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 DEFAULT_ROUTING_CACHE_SIZE = 10000
 
-
 @ray.remote
 class GlobalRequestLoadBalancer:
     """Global sticky-session + in-flight load balancer shared by all AgentLoopWorkers.
@@ -190,7 +189,6 @@ class GlobalRequestLoadBalancer:
         """Return the sum of in-flight requests across all currently registered servers."""
         return sum(self._inflight_requests.values())
 
-
 class LLMServerClient:
     """
     A class to manage multiple OpenAI compatible LLM servers. This class provides
@@ -276,7 +274,6 @@ class LLMServerClient:
             return output
         finally:
             self._release_server(server_id)
-
 
 class FullyAsyncLLMServerClient(LLMServerClient):
     """FullyLLMServerClient supports resume generation on partial rollout, making rollout interruption
@@ -421,7 +418,6 @@ class FullyAsyncLLMServerClient(LLMServerClient):
         final_output.extra_fields["min_global_steps"] = min_global_steps
         final_output.extra_fields["max_global_steps"] = max_global_steps
         return final_output
-
 
 class LLMServerManager:
     """LLMServerManager is responsible for:
@@ -594,24 +590,24 @@ class LLMServerManager:
     async def collect_spec_decode_metrics(self) -> dict[str, float]:
         """Aggregate EAGLE3 spec-decode acceptance across all replicas (since last call).
 
-        Returns a metrics dict with 4 keys 
+        Returns a metrics dict with 4 keys
         ``rollout/acceptance_rate``,            # num_accepted_tokens/num_draft_tokens
-        ``rollout/mean_acceptance_length``,    # 包含bonus token, 公式=1+ num_accepted_tokens/进行投机解码的次数
-        ``rollout/num_draft_tokens  ``,         # 所有draft预测的token总数，这里的所有怎么理解？？？
-        ``rollout/num_accepted_tokens``.        # 被policy model接受的draft token总数
+        - rollout/mean_acceptance_length, including the bonus token;
+        - rollout/num_draft_tokens;
+        - rollout/num_accepted_tokens.
         Empty dict if there were no drafts
         (spec decode disabled / no rollout since last call).
         """
         per_replica = await asyncio.gather(
             *[replica.pop_spec_decode_metrics() for replica in self.rollout_replicas]
-        )  # per_replica 的长度 = replica 的数量
+        )
         drafts = draft_tokens = accepted = 0
-        for d in per_replica:  # per_replica代表的是一个replica（推理服务实例），个 replica 占用若干 GPU，加载完整模型，一个replica内会处理多个request，也就是会接受多条prompt并生成对应回复。一个 replica 并行工作，提高系统吞吐量。
+        for d in per_replica:
             if not d:
                 continue
-            drafts += int(d.get("num_drafts", 0) or 0)    # 单个replica内的darft前向次数（等于policy验证次数）
-            draft_tokens += int(d.get("num_draft_tokens", 0) or 0)  # 单个replica内的darft token生成的总数
-            accepted += int(d.get("num_accepted_tokens", 0) or 0)   # 单个replica内的darft token接受的总数
+            drafts += int(d.get("num_drafts", 0) or 0)
+            draft_tokens += int(d.get("num_draft_tokens", 0) or 0)
+            accepted += int(d.get("num_accepted_tokens", 0) or 0)
         if draft_tokens == 0 and drafts == 0:
             return {}
         metrics = {
@@ -622,7 +618,6 @@ class LLMServerManager:
             metrics["rollout/acceptance_rate"] = accepted / draft_tokens
         if drafts > 0:
             metrics["rollout/mean_acceptance_length"] = 1.0 + accepted / drafts
-
 
         return metrics
 

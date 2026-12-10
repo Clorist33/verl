@@ -43,7 +43,6 @@ VLLM_LORA_PATH = "simon_lora_path"
 
 VLLM_ASCEND_REQUIRED_ENV_VARS = {"VLLM_ALL2ALL_BACKEND": "flashinfer_all2allv", "VLLM_ASCEND_ENABLE_NZ": "0"}
 
-
 def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config: Any) -> int:
     worker_local_rank = int(worker_local_rank)
     if parallel_config is None:
@@ -69,7 +68,6 @@ def _resolve_vllm_weight_sync_local_rank(worker_local_rank: int, parallel_config
     tp_rank = worker_local_rank % tp_size
     return int(dp_local_rank) * tp_size + tp_rank
 
-
 def set_death_signal():
     """Kill the current process when the parent process exits."""
     if platform.system() != "Linux":
@@ -78,7 +76,6 @@ def set_death_signal():
     libc.prctl(1, signal.SIGKILL)
     if os.getppid() == 1:
         os.kill(os.getpid(), signal.SIGKILL)
-
 
 def get_device_uuid(device_id: int) -> str:
     from vllm.platforms import current_platform
@@ -96,7 +93,6 @@ def get_device_uuid(device_id: int) -> str:
             return current_platform.get_device_uuid(device_id)
         except Exception:
             return get_platform().get_device_uuid(device_id=device_id)
-
 
 def get_vllm_max_lora_rank(lora_rank: int):
     """
@@ -118,7 +114,6 @@ def get_vllm_max_lora_rank(lora_rank: int):
     for rank in vllm_max_lora_ranks:
         if lora_rank <= rank:
             return rank
-
 
 # https://github.com/vllm-project/vllm/issues/13175
 def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Optional[list[int]] = None):
@@ -142,7 +137,6 @@ def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Option
         return logits
 
     model.compute_logits = MethodType(compute_logits, model)
-
 
 class vLLMColocateWorkerExtension:
     """
@@ -377,17 +371,16 @@ class vLLMColocateWorkerExtension:
         model_weight_names = {name for name, _ in model.named_parameters(remove_duplicate=False)}
         model_weight_names.update(name for name, _ in model.named_buffers())
 
-        logger.info(f"🔥 _iter_normalized_base_sync_weights: initial model_weight_names count={len(model_weight_names)}")
-        logger.info(f"🔥 _use_mtp_drafter_weight_sync()={self._use_mtp_drafter_weight_sync()}")
+        logger.debug("Initial model weight-name count: %d", len(model_weight_names))
 
-        # 🔥 FIX: For EAGLE3 MTP drafter, also include draft model parameter names.
+        # Accept draft.-prefixed names when the drafter owns the unprefixed parameter.
         # Draft weights arrive with "draft." prefix; we need to accept them by checking
         # the unprefixed name against the drafter's actual parameter names.
         if self._use_mtp_drafter_weight_sync():
-            logger.info("🔥 MTP drafter weight sync is enabled")
-            draft_model = getattr(self.model_runner.model, "draft_model", None) or \
-                          getattr(self.model_runner.model, "drafter", None)
-            logger.info(f"🔥 draft_model found: {draft_model is not None}")
+            draft_model = (
+                getattr(self.model_runner.model, "draft_model", None)
+                or getattr(self.model_runner.model, "drafter", None)
+            )
             if draft_model is not None:
                 # Add draft param names WITH the "draft." prefix so they pass validation
                 draft_count = 0
@@ -397,17 +390,15 @@ class vLLMColocateWorkerExtension:
                 for name, _ in draft_model.named_buffers():
                     model_weight_names.add(f"draft.{name}")
                     draft_count += 1
-                logger.info(f"🔥 Added {draft_count} draft weight names to validation set")
-                logger.info(f"🔥 Total model_weight_names count={len(model_weight_names)}")
+                logger.debug("Added %d draft weight names", draft_count)
         else:
-            logger.info("🔥 MTP drafter weight sync is NOT enabled, checking for draft. prefix in weights")
-            # Even if MTP sync is not enabled, still add draft model params if we see draft. prefix
+            # Also accept prefixed weights when the receiver was initialized separately.
             has_draft_prefix = any(name.startswith("draft.") for name, _ in weights)
-            logger.info(f"🔥 Found draft. prefix in weights: {has_draft_prefix}")
             if has_draft_prefix:
-                draft_model = getattr(self.model_runner.model, "draft_model", None) or \
-                              getattr(self.model_runner.model, "drafter", None)
-                logger.info(f"🔥 draft_model found: {draft_model is not None}")
+                draft_model = (
+                    getattr(self.model_runner.model, "draft_model", None)
+                    or getattr(self.model_runner.model, "drafter", None)
+                )
                 if draft_model is not None:
                     draft_count = 0
                     for name, _ in draft_model.named_parameters(remove_duplicate=False):
@@ -416,7 +407,7 @@ class vLLMColocateWorkerExtension:
                     for name, _ in draft_model.named_buffers():
                         model_weight_names.add(f"draft.{name}")
                         draft_count += 1
-                    logger.info(f"🔥 Added {draft_count} draft weight names (fallback path)")
+                    logger.debug("Added %d fallback draft weight names", draft_count)
 
         for name, tensor in weights:
             normalized_name = self._resolve_weight_name_for_vllm(
@@ -596,25 +587,12 @@ class vLLMColocateWorkerExtension:
         base_sync_done: bool,
         quant_prepared: bool = False,
     ):
-        logger.info(f"🔥 _update_weights called: total_weights={len(weights)}, peft_config={peft_config is not None}, base_sync_done={base_sync_done}")
+        logger.debug(
+            "Updating weights: count=%d, peft=%s, base_sync_done=%s",
+            len(weights), peft_config is not None, base_sync_done,
+        )
         if len(weights) > 0:
             logger.info(f"   First 10 weight names: {[name for name, _ in weights[:10]]}")
-
-        # ===== VLLM_PATH_PROBE_REVERT_20260821 (排查用,回退时删除本块) =====
-        try:
-            import vllm as _vllm_probe
-            import vllm.model_executor.models.llama_eagle3 as _eagle_probe
-            logger.info(f"🧭 VLLM_PATH_PROBE: vllm.__file__={_vllm_probe.__file__}")
-            logger.info(f"🧭 VLLM_PATH_PROBE: llama_eagle3.__file__={_eagle_probe.__file__}")
-            _drafter_probe = self._get_drafter_model()
-            if _drafter_probe is not None:
-                import inspect as _inspect_probe
-                _lw = type(_drafter_probe).load_weights
-                logger.info(f"🧭 VLLM_PATH_PROBE: drafter={type(_drafter_probe).__name__}, "
-                            f"load_weights@{_inspect_probe.getsourcefile(_lw)}")
-        except Exception as _e_probe:
-            logger.info(f"🧭 VLLM_PATH_PROBE failed: {_e_probe}")
-        # ===== END VLLM_PATH_PROBE_REVERT_20260821 =====
 
         if peft_config and base_sync_done:
             weights = dict(weights)
@@ -629,11 +607,11 @@ class vLLMColocateWorkerExtension:
             logger.info(f"vLLM load weights, loaded_params: {len(weights)}")
         else:
             weights = list(self._iter_normalized_base_sync_weights(weights))
-            logger.info(f"🔥 After _iter_normalized_base_sync_weights: {len(weights)} weights")
+            logger.debug("Normalized base-sync weights: %d", len(weights))
             if len(weights) > 0:
                 logger.info(f"   First 10: {[name for name, _ in weights[:10]]}")
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
-            logger.info(f"🔥 After split_buffer_updates: param_updates={len(param_updates)}, buffer_updates={len(buffer_updates)}")
+            logger.debug("Split updates: params=%d, buffers=%d", len(param_updates), len(buffer_updates))
             # Add the FP8 related logic here as sharding manager has been deprecated.
             # Check if FP8 quantization is enabled and apply appropriate weight loading
             if is_fp8_model(self.model_runner.vllm_config):
@@ -669,10 +647,10 @@ class vLLMColocateWorkerExtension:
                     is_eagle3 = spec is not None and spec.method == "eagle3"
 
                     if is_eagle3 and self._use_mtp_drafter_weight_sync():
-                        logger.info(f"🔥 EAGLE3: Before split, param_updates has {len(param_updates)} weights")
+                        logger.debug("EAGLE3 updates before routing: %d", len(param_updates))
                         logger.info(f"   First 10: {[name for name, _ in param_updates[:10]]}")
                         base_weights, draft_weights = self._split_weights_by_draft_prefix(param_updates)
-                        logger.info(f"🔥 EAGLE3: After split, base={len(base_weights)}, draft={len(draft_weights)}")
+                        logger.debug("EAGLE3 routed weights: base=%d, draft=%d", len(base_weights), len(draft_weights))
                         # Load base weights to main model
                         if base_weights:
                             self.model_runner.model.load_weights(
@@ -715,7 +693,6 @@ class vLLMColocateWorkerExtension:
         trainer_rank = int(trainer_rank_base) + local_rank if trainer_rank_base is not None else local_rank
         return f"ipc:///tmp/rl-colocate-zmq-{job_id}-replica-{replica_rank}-rank-{trainer_rank}.sock"
 
-
 class SuppressSignalInThread:
     def __enter__(self):
         self.original_signal = signal.signal
@@ -731,7 +708,6 @@ class SuppressSignalInThread:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         signal.signal = self.original_signal
-
 
 def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
     """
@@ -773,7 +749,6 @@ def build_cli_args_from_config(config: dict[str, Any]) -> list[str]:
             cli_args.append(json.dumps(v) if isinstance(v, dict) else str(v))
     return cli_args
 
-
 def build_mtp_speculative_config(
     method: str, num_speculative_tokens: int, engine_speculative_config: Any = None
 ) -> dict[str, Any]:
@@ -790,7 +765,6 @@ def build_mtp_speculative_config(
         "num_speculative_tokens": num_speculative_tokens,
         **{key: val for key, val in engine_speculative_config.items() if val is not None},
     }
-
 
 def build_eagle3_speculative_config(
     draft_model_path: str, num_speculative_tokens: int, engine_speculative_config: Any = None
@@ -812,11 +786,7 @@ def build_eagle3_speculative_config(
     if not isinstance(engine_speculative_config, Mapping):
         raise TypeError("rollout.engine_kwargs.vllm.speculative_config must be a mapping when EAGLE3 rollout is enabled")
 
-    # CRITICAL FIX: Draft model must use 'auto' load_format, not inherit 'dummy' from main model.
-    # The main model uses 'dummy' because weights come from actor sync, but draft weights must
-    # be loaded from disk. Without this, draft_load_config defaults to None and inherits the
-    # main model's 'dummy' loader, which skips all weight loading, leaving draft_id_to_target_id
-    # and other parameters at their random-initialized values, causing acceptance rate ≈ 0.
+    # The draft loads from disk even when the target expects online weights.
     config = {
         "method": "eagle3",
         "model": draft_model_path,
@@ -826,7 +796,6 @@ def build_eagle3_speculative_config(
     }
 
     return config
-
 
 def extract_prompt_logprobs(output: RequestOutput, num_prompt_logprobs: Optional[int], result_dict: dict[str, list]):
     """Extract prompt log probabilities from generation output."""

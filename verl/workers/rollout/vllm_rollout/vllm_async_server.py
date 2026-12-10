@@ -69,7 +69,6 @@ _RESET_PREFIX_CACHE_KWARGS = {}
 if _VLLM_VERSION >= version.parse("0.13.0"):
     _RESET_PREFIX_CACHE_KWARGS["reset_connector"] = True
 
-
 if _VLLM_VERSION > version.parse("0.11.0"):
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -87,10 +86,8 @@ if _VLLM_VERSION > version.parse("0.11.0"):
 else:
     from vllm.utils import FlexibleArgumentParser
 
-
 logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
-
 
 class vLLMHttpServer:
     """vLLM http server in single node, this is equivalent to launch server with command line:
@@ -175,7 +172,7 @@ class vLLMHttpServer:
         self._warned_missing_spec_decode_stats = False
 
         if self.rollout_mode != RolloutMode.HYBRID and self.config.load_format == "dummy":
-            logger.warning(f"rollout mode is {self.rollout_mode}, load_format is dummy, set to auto")
+            logger.warning("Rollout mode %s uses dummy weights; switching load_format to auto", self.rollout_mode)
             self.config.load_format = "auto"
 
         # used for http server
@@ -189,7 +186,7 @@ class vLLMHttpServer:
             if profiler_config.tool in ["torch", "npu"]:
                 tool_config = omega_conf_to_dataclass((profiler_config.tool_config or {}).get(profiler_config.tool))
             else:
-                logger.warning(f"agent loop only support torch and npu profiler, got {profiler_config.tool}")
+                logger.warning("Agent loop supports only torch/npu profiling; got %s", profiler_config.tool)
                 profiler_config = None
         self.profiler_controller = DistProfiler(self.replica_rank, config=profiler_config, tool_config=tool_config)
 
@@ -361,20 +358,6 @@ class vLLMHttpServer:
                 self.config.mtp.num_speculative_tokens,
                 args.get("speculative_config"),
             )
-
-        # DEBUG: Check model_config.eagle3 before condition
-        logger.warning("=" * 100)
-        logger.warning("DEBUG: Checking model_config.eagle3")
-        logger.warning("  model_config type: %s", type(self.model_config))
-        logger.warning("  hasattr(model_config, 'eagle3'): %s", hasattr(self.model_config, 'eagle3'))
-        if hasattr(self.model_config, 'eagle3'):
-            logger.warning("  model_config.eagle3: %s", self.model_config.eagle3)
-            if self.model_config.eagle3 is not None:
-                logger.warning("  model_config.eagle3.enable: %s", getattr(self.model_config.eagle3, 'enable', 'NO_ATTR'))
-                logger.warning("  model_config.eagle3.enable_rollout: %s", getattr(self.model_config.eagle3, 'enable_rollout', 'NO_ATTR'))
-        else:
-            logger.warning("  model_config does NOT have eagle3 attribute!")
-        logger.warning("=" * 100)
 
         if self.model_config.eagle3 is not None and self.model_config.eagle3.enable and self.model_config.eagle3.enable_rollout:
             args["speculative_config"] = build_eagle3_speculative_config(
@@ -747,9 +730,7 @@ class vLLMHttpServer:
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
             spec_decode_stats = getattr(final_res.metrics, "request_spec_decode_stats", None)
             if spec_decode_stats is None:
-                logger.warning("-" * 50)
-                logger.warning("DRAFT-ROLLOUT: WARNING - spec_decode_stats is None, draft NOT used in rollout")
-                logger.warning("-" * 50)
+                logger.debug("No per-request speculative decoding statistics returned")
                 if not self._warned_missing_spec_decode_stats:
                     logger.warning(
                         "vLLM MTP rollout metrics do not include request_spec_decode_stats; "
@@ -757,10 +738,8 @@ class vLLMHttpServer:
                     )
                     self._warned_missing_spec_decode_stats = True
             else:
-                logger.warning("-" * 50)
-                logger.warning("DRAFT-ROLLOUT: vLLM returned spec_decode_stats, num_draft=%d, num_accepted=%d",
+                logger.debug("vLLM spec stats: draft=%d, accepted=%d",
                                spec_decode_stats.num_draft_tokens, spec_decode_stats.num_accepted_tokens)
-                logger.warning("-" * 50)
                 extra_fields["spec_num_draft_tokens"] = spec_decode_stats.num_draft_tokens
                 extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
                 extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
@@ -785,11 +764,7 @@ class vLLMHttpServer:
         #         extra_fields["spec_num_accepted_tokens"] = spec_decode_stats.num_accepted_tokens
         #         extra_fields["spec_num_verify_steps"] = spec_decode_stats.num_verify_steps
 
-        # 这里原本每个请求都打一屏 EAGLE3 累计接受率。数字本身没丢：全局累加器由
-        # SpecDecodeStatLogger 维护，经 pop_spec_decode_metrics ->
         # LLMServerManager.collect_spec_decode_metrics -> compute_spec_decode_metrics
-        # 汇总成 rollout/spec_accept_rate 与 rollout/spec_accept_length 两个指标，
-        # 每步随 metrics 一起上报，比 per-request 打印可读得多。
 
         return TokenOutput(
             token_ids=token_ids,
@@ -1153,8 +1128,6 @@ class vLLMHttpServer:
             # See: https://github.com/vllm-project/vllm/pull/43001/
             engine_kwargs.setdefault("mm_processor_cache_gb", 0)
 
-        # EAGLE3 的 spec_decode_stats 依赖 vLLM 的 stat logger，必须强制打开
-        # （disable_log_stats=True 会让 SpecDecodeStatLogger 收不到任何数据）。
         logger.info(
             "forcing disable_log_stats=False for EAGLE3 spec-decode metrics (was %s)",
             engine_kwargs.get("disable_log_stats", "NOT_SET"),
@@ -1280,7 +1253,6 @@ class vLLMHttpServer:
         await self.engine.sleep(level=sleep_level)
         if _VLLM_VERSION >= version.parse("0.17.0"):
             await self.engine.reset_encoder_cache()
-
 
 class vLLMReplica(RolloutReplica):
     def __init__(

@@ -4,7 +4,7 @@ USE_MEGATRON=${USE_MEGATRON:-1}
 
 echo "1. install basic packages"
 pip uninstall -y triton triton-ascend
-# 安装与 vLLM-Ascend 0.18.0 对应的软件包
+# Install packages compatible with vLLM-Ascend 0.18.0.
 pip install torchvision==0.24.0
 pip install torchaudio==2.9.0
 pip install triton-ascend==3.2.1 --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
@@ -26,16 +26,16 @@ cd ..
 
 if [ $USE_MEGATRON -eq 1 ]; then
     echo "3. install Megatron & MindSpeed"
-    # 下载 MindSpeed，切换到指定 commit-id，并下载 Megatron-LM
+    # Download MindSpeed and Megatron-LM at the specified commits.
     git clone https://gitcode.com/Ascend/MindSpeed.git
     cd MindSpeed && git checkout core_r0.16.0 && cd ..
     git clone --depth 1 --branch core_r0.16.0 https://github.com/NVIDIA/Megatron-LM.git
 
-    # 安装 Megatron & MindSpeed
+    # Install Megatron and MindSpeed.
     pip install -e Megatron-LM
     pip install -e MindSpeed
 
-    # 安装 mbridge
+    # Install mbridge.
     pip install mbridge
 fi
 
@@ -43,7 +43,7 @@ echo "4. install verl"
 cd verl
 pip install -r requirements-npu.txt --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple/ --trusted-host triton-ascend.osinfra.cn
 pip install -v -e .
-# （可选）提示：为了更佳的使用体验，最好将 recipe 子模块更新至最新 commit
+# Optional: update the recipe submodule to the latest commit.
 cd recipe
 git checkout main
 cd ..

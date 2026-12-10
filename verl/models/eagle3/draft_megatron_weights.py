@@ -37,7 +37,6 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 # don't each need it threaded through; set by load_megatron_draft_weights, reset after.
 _ACTIVE_TP_GROUP = None
 
-
 def _tp_rank_world():
     """(rank, world) of the active draft TP group -> the global TP group if unset."""
     g = _ACTIVE_TP_GROUP
@@ -46,14 +45,12 @@ def _tp_rank_world():
     from megatron.core import parallel_state as mpu
     return mpu.get_tensor_model_parallel_rank(), mpu.get_tensor_model_parallel_world_size()
 
-
 def _shard_tp_weight(tensor: torch.Tensor, dim: int) -> torch.Tensor:
     """Chunk ``tensor`` along ``dim`` and keep this TP rank's slice."""
     rank, world = _tp_rank_world()
     if world == 1:
         return tensor
     return torch.chunk(tensor, world, dim=dim)[rank].contiguous()
-
 
 def _fuse_qkv_for_megatron(q, k, v, num_heads, num_groups, head_dim) -> torch.Tensor:
     """Fuse separate q/k/v into Megatron's per-query-group interleaved linear_qkv.
@@ -73,7 +70,6 @@ def _fuse_qkv_for_megatron(q, k, v, num_heads, num_groups, head_dim) -> torch.Te
     fused = torch.cat([q_g, k_g, v_g], dim=1)  # [ng, (r+2)*hd, in]
     return fused.reshape(num_groups * (r + 2) * head_dim, in_dim).contiguous()
 
-
 def _fuse_and_shard_qkv(q, k, v, num_heads, num_groups, head_dim, target) -> torch.Tensor:
     """Interleave-fuse q/k/v then column-shard along dim 0 for this TP rank.
 
@@ -88,7 +84,6 @@ def _fuse_and_shard_qkv(q, k, v, num_heads, num_groups, head_dim, target) -> tor
     fused = _fuse_qkv_for_megatron(q, k, v, num_heads, num_groups, head_dim)
     fused = _shard_tp_weight(fused, dim=0)
     return fused.to(dtype=target.dtype) if target is not None else fused
-
 
 def _shard_gate_up(gate: torch.Tensor, up: torch.Tensor, target) -> torch.Tensor:
     """Build this TP rank's linear_fc1 as [gate_local; up_local].
@@ -114,11 +109,9 @@ def _shard_gate_up(gate: torch.Tensor, up: torch.Tensor, target) -> torch.Tensor
     ).contiguous()
     return fused.to(dtype=target.dtype) if target is not None else fused
 
-
 _NO_TP_KEYS = {"eagle_module.fc.weight", "eagle_module.enorm.weight"}
 _COL_PARALLEL_RE = re.compile(r"(self_attention\.linear_qkv|mlp\.linear_fc1|eagle_output_layer)\.weight$")
 _ROW_PARALLEL_RE = re.compile(r"(self_attention\.linear_proj|mlp\.linear_fc2)\.weight$")
-
 
 def _shard_for_tp(megatron_key: str, tensor: torch.Tensor, model_state: dict) -> torch.Tensor:
     """Shard a single already-fused weight by its role (col=dim0, row=dim1), else pass through."""
@@ -131,20 +124,18 @@ def _shard_for_tp(megatron_key: str, tensor: torch.Tensor, model_state: dict) ->
         return _shard_tp_weight(tensor, dim=1).to(dtype=target.dtype)
     return tensor
 
-
 _L0 = "eagle_module.decoder.layers.0"  # draft is a single layer
-
 
 def map_hf_to_megatron_draft(hf_state, model_state, num_heads, num_groups, head_dim) -> dict:
     """Map an HF EAGLE3 draft ckpt to MegatronEagle3DraftModel's state dict.
 
-    HF layer-norm naming (per vLLM llama_eagle3): 
-    input_layernorm normalizes the EMBEDDING -> our eagle_module.enorm; 
-    hidden_norm normalizes the HIDDEN state -> the decoder layer-0 input_layernorm; 
+    HF layer-norm naming (per vLLM llama_eagle3):
+    input_layernorm normalizes the EMBEDDING -> our eagle_module.enorm;
+    hidden_norm normalizes the HIDDEN state -> the decoder layer-0 input_layernorm;
     post_attention_layernorm -> pre_mlp_layernorm.
-    q/k/v -> fused interleaved linear_qkv; 
-    gate/up -> fused linear_fc1. 
-    t2d/d2t are top-level buffers (unsharded). 
+    q/k/v -> fused interleaved linear_qkv;
+    gate/up -> fused linear_fc1.
+    t2d/d2t are top-level buffers (unsharded).
     embed_tokens is intentionally absent (injected + frozen from the policy).
     """
     mapped = {}
@@ -197,7 +188,6 @@ def map_hf_to_megatron_draft(hf_state, model_state, num_heads, num_groups, head_
 
     return mapped
 
-
 def _export_tp_world(group=None) -> int:
     """TP world size on the export path, where _ACTIVE_TP_GROUP is not set."""
     if group is not None:
@@ -205,7 +195,6 @@ def _export_tp_world(group=None) -> int:
     from megatron.core import parallel_state as mpu
 
     return mpu.get_tensor_model_parallel_world_size()
-
 
 def _gather_tp_weight(tensor: torch.Tensor, dim: int, group=None) -> torch.Tensor:
     """All-gather a TP-sharded weight along ``dim`` across the TP group."""
@@ -226,7 +215,6 @@ def _gather_tp_weight(tensor: torch.Tensor, dim: int, group=None) -> torch.Tenso
 
     # Concatenate along the split dimension
     return torch.cat(gathered_list, dim=dim).contiguous()
-
 
 def _unfuse_qkv_from_megatron(fused_qkv: torch.Tensor, num_heads: int, num_groups: int, head_dim: int):
     """Unfuse Megatron's interleaved linear_qkv back to separate q/k/v weights.
@@ -253,7 +241,6 @@ def _unfuse_qkv_from_megatron(fused_qkv: torch.Tensor, num_heads: int, num_group
 
     return q.contiguous(), k.contiguous(), v.contiguous()
 
-
 def _unfuse_gate_up(fused_weight: torch.Tensor, world: int = 1) -> tuple:
     """Unfuse an ALL-GATHERED linear_fc1 back to separate full gate and up weights.
 
@@ -271,7 +258,6 @@ def _unfuse_gate_up(fused_weight: torch.Tensor, world: int = 1) -> tuple:
     gate = torch.cat([blocks[2 * i] for i in range(world)], dim=0)
     up = torch.cat([blocks[2 * i + 1] for i in range(world)], dim=0)
     return gate.contiguous(), up.contiguous()
-
 
 def map_megatron_to_hf_draft(megatron_state: dict, num_heads: int, num_groups: int, head_dim: int, tp_group=None) -> dict:
     """Map MegatronEagle3DraftModel's state dict back to HF EAGLE3 draft format.
@@ -358,7 +344,7 @@ def map_megatron_to_hf_draft(megatron_state: dict, num_heads: int, num_groups: i
             pass  # Not exported
 
         else:
-            logger.warning(f"[eagle] Unrecognized Megatron draft key during export: {key}")
+            logger.warning("Unrecognized Megatron draft key during export: %s", key)
 
     # ⚠️ DO NOT add "model." prefix here!
     # vLLM's Eagle3LlamaForCausalLM.load_weights() automatically adds "model." prefix
@@ -366,7 +352,6 @@ def map_megatron_to_hf_draft(megatron_state: dict, num_heads: int, num_groups: i
     # If we add it here, it becomes "model.model.fc.weight" which causes KeyError
 
     return hf_state
-
 
 def _load_hf_draft_state(draft_path: str) -> dict:
     """Load the HF draft ckpt state dict (safetensors preferred, then .bin)."""
@@ -389,8 +374,6 @@ def _load_hf_draft_state(draft_path: str) -> dict:
         raise FileNotFoundError(f"[eagle] no weight files (*.safetensors/*.bin) in {draft_path!r}")
     return state
 
-
-
 def _target_state(draft) -> dict:
     """Build {name: tensor} from params + buffers (avoids Megatron _get_extra_state)."""
     st = {name: p for name, p in draft.named_parameters()}  # trainable params
@@ -398,7 +381,6 @@ def _target_state(draft) -> dict:
         if buf is not None:
             st[name] = buf
     return st
-
 
 def load_megatron_draft_weights(draft, draft_path: str, tp_group=None) -> None:
     """Load + TP-shard the HF EAGLE3 draft ckpt into a MegatronEagle3DraftModel (in place).
@@ -430,7 +412,7 @@ def load_megatron_draft_weights(draft, draft_path: str, tp_group=None) -> None:
     missing = [k for k in missing if not k.startswith("embed_tokens")]
     world = tp_group.size() if tp_group is not None else _tp_rank_world()[1]
 
-    logger.warning(
+    logger.info(
         "eagle3: loaded MEGATRON draft weights (tp=%d, mapped=%d, missing=%d, unexpected=%d)",
         world, len(mapped), len(missing), len(unexpected),
     )

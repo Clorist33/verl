@@ -41,7 +41,6 @@ import torch
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-
 def stack_records(records, device=None, dtype=None) -> dict:
     """Batch per-sample stashed windows into draft-forward inputs.
 
@@ -88,14 +87,12 @@ def stack_records(records, device=None, dtype=None) -> dict:
         "loss_mask": _stack("loss_mask", False),
     }
 
-
 def _chunks(seq, size):
     if not size or size <= 0 or size >= len(seq):
         yield seq
         return
     for i in range(0, len(seq), size):
         yield seq[i : i + size]
-
 
 def _dp_all_ranks_ready(has_records: bool) -> bool:
     """MIN-reduce readiness over the draft's data-parallel group.
@@ -138,7 +135,6 @@ def _dp_all_ranks_ready(has_records: bool) -> bool:
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
     return bool(flag.item())
 
-
 def refresh_frozen_teacher_head(engine, global_step: Optional[int] = None):
     """Re-snapshot the policy ``lm_head`` onto ``engine._eagle3.frozen_lm_head``.
 
@@ -170,7 +166,7 @@ def refresh_frozen_teacher_head(engine, global_step: Optional[int] = None):
     draft_holder = getattr(gpt, "_eagle3_draft", None)
     draft = draft_holder[0] if draft_holder else None
     if draft is None or not hasattr(draft, "t2d"):
-        logger.warning("[DRAFT-TEACHER] no draft/t2d available; skipping snapshot")
+        logger.debug("[DRAFT-TEACHER] no draft/t2d available; skipping snapshot")
         return None
 
     if getattr(gpt, "share_embeddings_and_output_weights", False):
@@ -190,7 +186,6 @@ def refresh_frozen_teacher_head(engine, global_step: Optional[int] = None):
         weight, draft.t2d, tp_size=tp_size, global_step=global_step
     )
     return state.frozen_lm_head
-
 
 def refresh_frozen_draft_embedding(engine, global_step: Optional[int] = None) -> bool:
     """Refresh the frozen draft embedding from the current policy snapshot.
@@ -222,7 +217,6 @@ def refresh_frozen_draft_embedding(engine, global_step: Optional[int] = None) ->
     if refreshed:
         state.frozen_embedding_source_step = global_step
     return refreshed
-
 
 def train_draft_from_store(
     engine,
@@ -326,13 +320,7 @@ def train_draft_from_store(
             head.source_step,
             global_step,
         )
-    # NOTE: the check above compares step numbers, so it cannot see an
-    # ordering mistake *within* a step -- taking the snapshot after
-    # update_actor carries the right step number while holding the wrong
-    # weights. That was a real bug here (fixed by moving the snapshot ahead
-    # of update_actor); it is caught by placement, not by this warning.
-    # Detecting it at runtime would mean hashing the head at collection time
-    # and comparing, which costs a full-head read on every step.
+    # Step labels cannot detect a snapshot taken after the actor update.
 
     gpt = _unwrap_gpt(engine.module)
     draft_holder = getattr(gpt, "_eagle3_draft", None)

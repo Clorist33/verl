@@ -1,37 +1,9 @@
 #!/usr/bin/env bash
-# BASELINE V1 | Qwen3-8B | 纯 GRPO，无 EAGLE3 | Megatron | Ascend NPU
-# ===========================================================================
-# 本脚本是 run_qwen3_eagle3_megatron_Qwen3-8B_serial-training-v3.sh 的对照基线：
-# 完全关闭 EAGLE3 —— 既不训练 draft，也不在 rollout 侧做投机解码。
-#
-# ---- 与 serial-training-v3 的差异 ----
-#   ① DRAFT_ENABLE_TRAIN=False      -> Megatron 侧不构建 draft，不采集 hidden
-#   ② EAGLE3_ENABLE_ROLLOUT=False   -> vLLM 不带 speculative_config，普通自回归解码
-#   ③ 删掉全部 draft 专有参数（LR / 采集配额 / 内循环 / scheduler），留着只会误导
-#   其余（模型、数据、batch、并行度、actor_lr、采样参数）与 v3 逐项一致，
-#   这样两边的差异只有 EAGLE3 本身。
-#
-# ---- 两个开关为什么这么设 ----
-#   Eagle3Config.enable 是从两个子开关**自动推导**的（workers/config/model.py:134）：
-#       if self.enable_train or self.enable_rollout: self.enable = True
-#   所以 enable_train=False + enable_rollout=False 会让 enable 自动为 False，
-#   整条 eagle3 链路（draft 构建 / hidden capture / vLLM spec config）都不建立。
-#   不需要、也没有单独的 eagle3.enable=False 可传。
-#
-# ---- 本基线用来回答什么 ----
-#   EAGLE3 的净收益 = v3 的吞吐/接受率 − 本基线的吞吐
-#   关注 perf/throughput、timing_s/step、timing_s/gen，以及 response 长度分布
-#   （长度分布必须与 v3 接近，否则两边的 token 量不可比）。
-#   本基线没有 rollout/acceptance_rate 等 spec 指标 —— 没有 draft 就没有接受率。
-#
-# Usage:
-#   bash examples/eagle3/run_qwen3_eagle3_megatron_Qwen3-8B_baseline-v1.sh
-#   # 覆盖示例（步数要与对照的 v3 轮次一致）：
-#   ACTOR_TRAINING_STEPS=100 bash examples/eagle3/run_qwen3_eagle3_megatron_Qwen3-8B_baseline-v1.sh
-# ===========================================================================
+# Baseline: run GRPO without EAGLE3 training or speculative rollout.
+# Usage: ACTOR_TRAINING_STEPS=100 bash examples/eagle3/run_qwen3_eagle3_megatron_Qwen3-8B_baseline-v1.sh
 set -xeuo pipefail
 
-# ===== 关键环境变量必须最先设置 =====
+# Runtime and Ray settings.
 export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}
 export HCCL_CONNECT_TIMEOUT=1500
 export HCCL_HOST_SOCKET_PORT_RANGE=60000-60500
@@ -44,9 +16,6 @@ export HCCL_OP_EXPANSION_MODE=${HCCL_OP_EXPANSION_MODE:-AIV}
 export VLLM_USE_V1=1
 export VLLM_LOGGING_LEVEL=INFO
 
-# ============================================
-# Ray 集群预检查和启动
-# ============================================
 RAY_RUNNING=false
 if ray status >/dev/null 2>&1; then
     CURRENT_GPUS=$(python3 -c "import ray; ray.init(address='auto'); g=ray.cluster_resources().get('GPU',0); ray.shutdown(); print(g)" 2>/dev/null || echo "0")
@@ -64,32 +33,22 @@ if [ "$RAY_RUNNING" = false ]; then
     sleep 2
 fi
 
-# ===== 路径 =====
-# DRAFT_PATH 仍需给一个合法路径：Eagle3Config.__post_init__ 在 enable_rollout=True
-# 时会校验它非空（model.py:137-139）。本基线 enable_rollout=False，该校验不触发，
-# 但保留变量便于与 v3 对照阅读。draft 权重不会被加载。
+# Model and experiment settings.
 POLICY_PATH=${POLICY_PATH:-/home/weight/Qwen3-8B}
 DRAFT_PATH=${DRAFT_PATH:-/home/weight/qwen3_8b_eagle3}
 
-# ===== 硬件（Qwen3-8B Dense: 16 卡, TP4 x DP4）=====
 NNODES=${NNODES:-1}
 NPUS_PER_NODE=${NPUS_PER_NODE:-16}
 
-# ===== EAGLE3 全关（本基线的核心）=====
-# 两个子开关都为 False -> Eagle3Config.enable 自动推导为 False
 DRAFT_ENABLE_TRAIN=${DRAFT_ENABLE_TRAIN:-False}
 EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-False}
 
-# ===== 训练步数 =====
-# 与 v3 保持同一口径：v3 下 total == actor，这里没有 draft 步，两者天然相同。
-# 对照实验时必须与 v3 轮次用同一个值。
 ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}
 
-# ===== 数据 / batch / 调度（与 v3 逐项一致）=====
+# Data and batch settings.
 TRAIN_FILE=${TRAIN_FILE:-/home/t00972278/dataset/dapo-math-17k/dapo-math-17k.parquet}
 VAL_FILE=${VAL_FILE:-/home/t00972278/dataset/dapo-math-17k/test.parquet}
 
-# 采样顺序：与 v3 用同一 seed，两边才吃到同一批 prompt（否则数据不可比）
 DATA_SHUFFLE=${DATA_SHUFFLE:-True}
 DATA_SEED=${DATA_SEED:-1234}
 max_prompt_length=${MAX_PROMPT_LENGTH:-512}
@@ -107,7 +66,7 @@ save_freq=${SAVE_FREQ:--1}
 test_freq=${TEST_FREQ:--1}
 ppo_max_token_len=$((max_prompt_length + max_response_length))
 
-# ===== 并行度（与 v3 一致）=====
+# Parallel settings.
 train_tp=${TRAIN_TP:-4}
 train_pp=1
 train_cp=1
@@ -126,25 +85,24 @@ PROFILE_ROLLOUT=${PROFILE_ROLLOUT:-False}
 PROFILE_ACTOR=${PROFILE_ACTOR:-False}
 PROFILE_SAVE_PATH=${PROFILE_SAVE_PATH:-/home/t00972278/desk/eagle3_train/eagle3_result/profile_baseline/with-stack/gen-tp1-only}
 
-# ===== 指标持久化 =====
 export VERL_FILE_LOGGER_ROOT="/home/t00972278/desk/eagle3_train/eagle3_result/logs/metrics"
 export TENSORBOARD_DIR="/home/t00972278/desk/eagle3_train/eagle3_result/logs/tb/${experiment_name}"
 TRAINER_LOGGER='["console","file","tensorboard"]'
 
-# ===== 参数配置记录 =====
+# Run metadata.
 RUN_CONFIG_DIR="/home/t00972278/desk/eagle3_train/eagle3_result/run_configs"
 mkdir -p "${RUN_CONFIG_DIR}"
 RUN_TAG="$(date +%Y%m%d_%H%M%S)"
 RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
 {
-    echo "==== BASELINE V1 run config | ${RUN_TAG} (无 EAGLE3) ===="
+    echo "==== BASELINE V1 run config | ${RUN_TAG} (EAGLE3 disabled) ===="
     echo "git_branch  : $(git -C /home/t00972278/verl branch --show-current)"
     echo "git_commit  : $(git -C /home/t00972278/verl rev-parse --short HEAD)"
     echo "policy      : ${POLICY_PATH}"
-    echo "eagle3      : enable_train=${DRAFT_ENABLE_TRAIN} enable_rollout=${EAGLE3_ENABLE_ROLLOUT}  (全关)"
+    echo "eagle3      : enable_train=${DRAFT_ENABLE_TRAIN} enable_rollout=${EAGLE3_ENABLE_ROLLOUT}  (both disabled)"
     echo "batch       : train_bsz=${train_prompt_bsz} mini=${train_prompt_mini_bsz} actor_micro=${ACTOR_PPO_MICRO_BATCH_SIZE_PER_GPU}"
     echo "seq         : prompt<=${max_prompt_length} response<=${max_response_length}"
-    echo "rollout     : n=${n_resp_per_prompt} gen_tp=${gen_tp}  (无投机解码)"
+    echo "rollout     : n=${n_resp_per_prompt} gen_tp=${gen_tp}  (standard decoding)"
     echo "parallel    : tp=${train_tp} pp=${train_pp} cp=${train_cp} sp=${train_sp} (16 cards -> dp=$((16 / train_tp)))"
     echo "actor_lr    : ${actor_lr}"
     echo "steps       : total=${total_training_steps} save_freq=${save_freq} epochs=${total_epochs}"
@@ -156,6 +114,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
 
 ########################### parameter arrays ###########################
 
+# Hydra overrides.
 DATA=(
     data.train_files="['$TRAIN_FILE']"
     data.val_files="['$VAL_FILE']"
@@ -170,10 +129,6 @@ DATA=(
     data.seed=${DATA_SEED}
 )
 
-# EAGLE3 相关只保留三个开关 + draft_model_path。
-# draft_optim_* / draft_collect_* / draft_lr_* 全部省略：enable_train=False 时
-# setup_eagle3_training 直接 early-return，这些字段不会被读到，写进来只会让人
-# 误以为 baseline 也在训 draft。
 MODEL=(
     actor_rollout_ref.model.path="${POLICY_PATH}"
     actor_rollout_ref.model.use_remove_padding=True
@@ -189,8 +144,6 @@ ALGORITHM=(
     algorithm.kl_ctrl.kl_coef=0.0
 )
 
-# draft_* 的 ++ 覆盖全部去掉（v3 里那批 draft_steps_per_trigger /
-# draft_collect_* 等）：它们只被 v3 的延后训练路径读，本基线不走那条路。
 ACTOR=(
     actor_rollout_ref.actor.use_torch_compile=False
     actor_rollout_ref.actor.use_dynamic_bsz=False
@@ -241,10 +194,6 @@ REF=(
     actor_rollout_ref.ref.megatron.vanilla_mbridge=True
 )
 
-# 采样参数与 v3 逐项一致（temperature/top_p/top_k/max_num_seqs/batched_tokens），
-# 否则生成分布不同，吞吐对比会掺入采样差异。
-# 没有 num_speculative_tokens：enable_rollout=False 时 vLLM 不带 speculative_config
-# （vllm_async_server.py:401 的分支不进入），走普通自回归解码。
 ROLLOUT=(
     actor_rollout_ref.rollout.name=vllm
     actor_rollout_ref.rollout.n=${n_resp_per_prompt}
@@ -272,8 +221,6 @@ ROLLOUT=(
     actor_rollout_ref.rollout.profiler.tool_config.npu.profile_token_end=60
 )
 
-# 没有 +trainer.actor_training_steps：那是 v3 串行调度用的，
-# ENABLE_SERIAL_TRAINING=False 时 _initialize_serial_training_config 不执行。
 TRAINER=(
     trainer.logger="${TRAINER_LOGGER}"
     trainer.project_name="${project_name}"

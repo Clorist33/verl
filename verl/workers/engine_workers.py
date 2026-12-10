@@ -57,7 +57,6 @@ from verl.workers.utils.losses import ppo_loss
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-
 def _eagle3_scalar_global_step(data) -> int:
     """Read ``global_steps`` off a batch as a plain int.
 
@@ -78,7 +77,6 @@ def _eagle3_scalar_global_step(data) -> int:
         value = value[0]
     return int(value) if value is not None else 0
 
-
 def _empty_dispatch_output():
     """An empty, concat-able return value for side-effect-only worker methods.
 
@@ -88,7 +86,6 @@ def _empty_dispatch_output():
     value. ``None`` fails that assert.
     """
     return tu.get_tensordict(tensor_dict={}, non_tensor_dict={}).cpu()
-
 
 def _with_routing_replay_flag(enabled: bool):
     """Decorator to set 'enable_routing_replay' flag on the data TensorDict."""
@@ -103,7 +100,6 @@ def _with_routing_replay_flag(enabled: bool):
         return wrapper
 
     return decorator
-
 
 class TrainingWorker(Worker, DistProfilerExtension):
     """
@@ -165,13 +161,13 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         self.model_config.model_type = self.config.model_type
         self.engine: BaseEngine = EngineRegistry.new(
-            model_type=self.config.model_type,             # eagle3传入参数是"language_model"
-            backend=self.engine_config.strategy,           # eagle3传入参数是megatron
+            model_type=self.config.model_type,
+            backend=self.engine_config.strategy,
             model_config=self.model_config,
             engine_config=self.engine_config,
             optimizer_config=self.optimizer_config,
             checkpoint_config=self.checkpoint_config,
-        )     # 在eagle3的训练里，self.engine是MegatronEngineWithLMHead的一个实例
+        )
 
         # build dispatch info
         self._register_dispatch_collect_info(
@@ -207,7 +203,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         Reset the model engine to the initial state. If the engine is not initialized,
         we initialize it. Otherwise, reload ckpt and reset states
         """
-        self.engine.initialize()         # engine初始化，在eagle3的训练里，self.engine是MegatronEngineWithLMHead的一个实例。会跳到transformer_impl.py的MegatronEngine.initialize()
+        self.engine.initialize()
 
     def _postprocess_output(self, output, *, global_token_num, delta_time, forward_only, images_seqlens):
         """
@@ -367,21 +363,11 @@ class TrainingWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
     @DistProfiler.annotate(color="red", role="train_batch")
     def train_batch(self, data: TensorDict) -> TensorDict:
-        """训练一个 batch（路由入口）
-
-        只有一条路径：_train_batch_original（并行模式或串行的 actor 步）。draft 训练
-        由 update_draft_deferred 在 update_actor 之后单独驱动。
-        """
+        """Train one actor batch; draft training has a separate entry point."""
         return self._train_batch_original(data)
 
     def _train_batch_original(self, data: TensorDict) -> TensorDict:
-        """原有的 train_batch 逻辑（完全不改动，只是重命名）
-
-        【原有逻辑封装】这是原有 train_batch 方法的完整复制。
-        所有逻辑完全不变，只是移动到这个独立方法中。
-
-        关闭串行开关后，执行路径会进入此方法，代码 100% 是原有逻辑。
-        """
+        """Run the standard actor training batch."""
         assert self.loss_fn is not None, "loss function can't be None when calling train_batch"
         assert not self.engine_config.forward_only, "Can't run `train_batch` when forward_only is in the engine config."
         # global_token_num should be a list of number of tokens of each seq in this batch
@@ -488,7 +474,6 @@ class TrainingWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, hdfs_path=None, del_local_after_load=False):
         return self.engine.load_checkpoint(local_path, hdfs_path, del_local_after_load)
-
 
 class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     """Hybrid worker that includes actor model, rollout and optional ref model.
@@ -634,8 +619,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             actor_config: ActorConfig = omega_conf_to_dataclass(self.config.actor)
             actor_config.model_config = model_config
 
-            # === 串行训练：存到 self 供 v3 的 draft 采集/训练配置读取（见 _eagle3_collect_config、
-            #     update_draft_deferred）。原注释说的 _apply_draft_batch_config 已是 v1/v2 死代码。===
             self.actor_config = actor_config
 
             distillation_config: Optional[DistillationConfig] = (
@@ -687,8 +670,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 )
             else:
                 self.loss_fn = partial(ppo_loss, config=actor_config)
-            self.actor = self.actor_worker_cls(config=actor_training_config)    # 建内层 actor worker，actor_worker_cls = TrainingWorker
-            self.actor.reset()                                                  # ← 往这，RPC 到内层 worker，跳到TrainingWorker.reset()
+            self.actor = self.actor_worker_cls(config=actor_training_config)
+            self.actor.reset()
             self.actor.set_loss_fn(self.loss_fn)
             self.set_dispatch_collect(mesh_name="actor", **self.actor.get_dispatch_collect())
 
@@ -747,12 +730,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="blue", role="actor_compute_log_prob")
     @_with_routing_replay_flag(enabled=True)
     def compute_log_prob(self, data: TensorDict) -> TensorDict:
-        # v3 deferred draft training: this forward is the one PPO already pays
-        # for, so it is where draft features get harvested. Opening the store
-        # before the forward and leaving it filled afterwards is the whole
-        # handoff -- update_draft_deferred drains it later in the same step.
-        self._eagle3_open_collection(data)    # 只是打开eagle3采集数据的开关（计算teacher-logits的hiddenstates，draft的输入所需的hiddenstates）
-        output = self.actor.infer_batch(data)    # 从这里开始真的往下走，会跳转到engine/base.py 的 infer_batch()
+        # Harvest features during the existing old-log-prob forward.
+        self._eagle3_open_collection(data)
+        output = self.actor.infer_batch(data)
 
         return output.cpu() if output is not None else None
 
@@ -780,11 +760,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         cfg = self._eagle3_collect_config(global_step)
         state.collect_config = cfg
 
-        # Reset the step's quota here, NOT in _postprocess: that runs once per
-        # micro-batch, and at micro_batch_size_per_gpu=1 each call sees a single
-        # sequence, so a per-call quota of 16 can never bind. Resetting per
-        # micro-batch is what let a step collect one window per sequence
-        # (64 per rank) instead of the 16 budgeted.
+        # Share one collection budget across all micro-batches in this step.
+
         from verl.models.eagle3.collect_plan import CollectBudget
 
         state.collect_budget = CollectBudget(
@@ -856,39 +833,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         train_bsz = getattr(self.actor_config, "draft_train_batch_size_per_gpu", None)
         train_bsz = int(train_bsz) if train_bsz else 4
 
-        # 把 global_step 挂到 engine 上，供 eagle3_backward_step 记录 last_trained_global_step
-        # (#2 权重只在训过的步同步，镜像 SpeCo speco_worker.py:921 的 last_trained_step）
         engine._eagle3_last_global_step = global_step
 
-        # 刻意不进入 engine 的 train_mode/eval_mode：v3 的 draft 训练不需要 policy 的
-        # 任何上下文，而 train_mode 的三件事在这里全部落空或有害。
-        #
-        #   1) _context_switch 搬参数 —— 必须不搬。此刻 policy 的参数/优化器/grad
-        #      buffer 都已被 update_actor 退出时搬回 CPU（storage().resize_(0)，见
-        #      megatron_utils.offload_megatron_model_to_cpu）。draft 训练时显存是空的
-        #      正是 v3 相对并行方案的核心收益；搬回来是每卡 ~32GB（8B/TP4 的参数+Adam
-        #      state+grad buffer），直接摧毁这个错峰。
-        #   2) module.train() —— 只作用于 engine.module（policy 的 chunk 列表）。draft
-        #      被刻意用单元素列表挂在 GPT 上（eagle3_patch.py 的 _eagle3_draft），不在
-        #      policy 子模块树里，这个调用碰不到它。
-        #   3) 退出时 optimizer_zero_grad() —— 清的是 **policy** 的 grad buffer，而
-        #      draft 用独立的 torch.optim.AdamW（engine_support._build_draft_optimizer）。
-        #      这一条不只是无用：grad_offload=True 时 buffer 已被 resize_(0)，对它
-        #      zero_() 会抛 "tensor has a non-zero number of elements, but its data is
-        #      not allocated yet"。真机就是这么崩的（20260901 07:58）。
-        #      注意 zero_grad_on_exit=False 也挡不住异常路径（__exit__ 的条件是
-        #      `zero_grad_on_exit or exc_type is not None`），那会用这个 RuntimeError
-        #      盖掉 draft 训练本身的真实异常。不进上下文才彻底。
-        #
-        # 副作用是 engine.mode 不会被设成 "train"。唯一的消费者是 mindspeed 后端的
-        # FP8 权重复用（mindspeed/utils.py:240，靠它决定是否释放高精度权重），而它挂在
-        # engine.to() 里 —— 本路径不搬运，所以永远不会执行到；megatron 后端更不经过
-        # 那段代码。若将来迁到 mindspeed+FP8，要重新决策的是"draft 训练期间 policy 的
-        # 高精度权重该不该释放"，而不是简单把上下文加回来。
-        #
-        # draft 训练自身所需的一切都独立于这套机制：权重在 setup 时就 .to(device) 常驻，
-        # embedding 是从 policy copy_ 来的独立副本（非共享引用），优化器自带
-        # optim_offload 开关，teacher 是已在设备上的 frozen_lm_head 快照。
+        # Do not reload or reset the offloaded policy through an engine context.
         with Timer(name="draft_deferred", logger=None) as timer:
             result = train_draft_from_store(
                 engine,
@@ -903,7 +850,6 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             return None
         losses = result["losses"]
         metrics = {
-            # draft_loss 取触发内均值；first/last 用于观察单次触发内是否真的在学
             "draft_loss": [sum(losses) / len(losses)],
             "draft_loss_first": [losses[0]],
             "draft_loss_last": [losses[-1]],
@@ -915,22 +861,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
     def snapshot_draft_teacher(self, data: TensorDict) -> None:
-        """Snapshot policy-owned draft inputs **before** update_actor runs.
-
-        Ordering here is load-bearing and the failure is silent.
-
-        The hidden states this step stashed were produced during compute_log_prob,
-        i.e. by the weights as they stood *before* any of this step's mini-batch
-        updates. Both the frozen draft embedding and the teacher ``lm_head`` must
-        come from that same set of weights. Snapshotting after update_actor mixes
-        post-update weights with pre-update hidden states -- a combination that
-        never existed as a model.
-
-        Nothing raises if this is skipped or ordered wrongly. The draft trains
-        against a slightly wrong target and the only symptom is an acceptance
-        rate that does not climb. verl-SpeCo pins the same ordering at
-        speco_ray_trainer.py:1891 (sync) vs :1895 (update).
-        """
+        """Snapshot the pre-update policy embedding and teacher head."""
         from verl.models.eagle3.deferred_training import (
             refresh_frozen_draft_embedding,
             refresh_frozen_teacher_head,
@@ -941,18 +872,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if state is None or not state.enabled:
             return _empty_dispatch_output()
         global_step = _eagle3_scalar_global_step(data)
-        # 必须在 engine 的 mode 上下文内跑。param_offload=True 时，policy 参数只在
-        # train_mode/eval_mode 内被搬到设备上（BaseEngineCtx._context_switch），
-        # 上下文之外 policy 权重是 CPU 张量；两个 refresh 都要做 TP all_gather，
-        # 拿 CPU 张量进 HCCL 会直接失败——真机表现为
-        # frozen_teacher.py 的 HcclAllgather RuntimeError（异步算子，报错点还会被延后
-        # 到下一行的索引，很难从栈上看出真因）。TP=1 时不做 all_gather，所以只有
-        # TP>1 才暴露，单元测试也照不到。
-        #
-        # 用 eval_mode 而不是 train_mode：这里只**读** lm_head，不训练。eval 路径
-        # 只 load 模型参数（load_grad=False），跳过优化器状态——对 8B 模型来说
-        # Adam state 是权重的两倍，白搬一趟。也不会像 train_mode 那样在退出时
-        # zero_grad。
+        # eval_mode loads policy parameters without loading its optimizer.
         with engine.eval_mode():
             if not refresh_frozen_draft_embedding(engine, global_step=global_step):
                 raise RuntimeError(
@@ -960,15 +880,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     "from the pre-update policy snapshot"
                 )
             refresh_frozen_teacher_head(engine, global_step=global_step)
-        # 返回空 TensorDict 而不是 None：本方法只做副作用（快照挂到 state 上），
-        # 但 make_nd_compute_dataproto_dispatch_fn 的 collect 阶段会断言各 rank
-        # 的返回值可 concat（decorator.py:260），None 不满足，真机表现为
-        # "AssertionError: expecting concatable output, but got element type NoneType"。
-        #
-        # 注意不能照抄 update_draft_deferred 的 "非 src rank 返回 None"：那个能过
-        # 是因为 collect_mask 只保留 src rank 的输出（collect_nd_compute:245），
-        # 它的 None 恰好都落在被过滤掉的 rank 上。本方法所有 rank 都到这里，
-        # src rank 也必须给出可 concat 的值。
+        # Dispatch requires a concatenable result from every participating rank.
         return _empty_dispatch_output()
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))

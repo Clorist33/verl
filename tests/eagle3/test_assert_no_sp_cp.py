@@ -11,23 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit test for the EAGLE3 SP/CP gate `_assert_no_sp_cp` after the 2026-08-11 change.
-
-Change under test (开发过程记录/debug梳理/SP冲突根因与放开.md):
-  - SP (sequence_parallel) is now ALLOWED. eagle3_patch._postprocess gathers the
-    SP-sharded capture back to full sequence, and Megatron MoE+TP>1 requires SP.
-  - CP (context_parallel_size>1) is still FORBIDDEN (no CP-dim gather in _postprocess).
-
-We mock `megatron.core.parallel_state` so the test needs NO distributed init / NPU.
-Run:
-    cd /home/t00972278/verl && python tests/eagle3/test_assert_no_sp_cp.py
-    # or: pytest tests/eagle3/test_assert_no_sp_cp.py -v
-"""
+'Verify context-parallel guards and sequence-parallel support.'
 
 import sys
 import types
 from contextlib import contextmanager
-
 
 class _FakeConfig:
     """Stand-in for gpt.config carrying only the sequence_parallel flag."""
@@ -35,20 +23,13 @@ class _FakeConfig:
     def __init__(self, sequence_parallel):
         self.sequence_parallel = sequence_parallel
 
-
 class _FakeGPT:
     def __init__(self, sequence_parallel):
         self.config = _FakeConfig(sequence_parallel)
 
-
 @contextmanager
 def _mock_parallel_state(cp_size, tp_size):
-    """Inject a fake megatron.core.parallel_state with fixed CP/TP world sizes.
 
-    `_assert_no_sp_cp` does `from megatron.core import parallel_state as mpu`
-    at call time, so patching sys.modules before the call is enough and avoids
-    importing/initializing real Megatron distributed state.
-    """
     import megatron.core as mcore
 
     real_ps = getattr(mcore, "parallel_state", None)
@@ -65,7 +46,6 @@ def _mock_parallel_state(cp_size, tp_size):
             mcore.parallel_state = real_ps
             sys.modules["megatron.core.parallel_state"] = real_ps
 
-
 def _run_case(name, sp, cp, tp, expect_raise):
     from verl.models.eagle3.engine_support import _assert_no_sp_cp
 
@@ -80,7 +60,6 @@ def _run_case(name, sp, cp, tp, expect_raise):
     ok = (raised is not None) == expect_raise
     status = "PASS" if ok else "FAIL"
     detail = f"raised={raised!r}" if raised is not None else "no raise"
-    print(f"  [{status}] {name}: SP={sp} CP={cp} TP={tp} -> {detail}")
     if not ok:
         raise AssertionError(
             f"{name}: expected {'raise' if expect_raise else 'no raise'} "
@@ -95,9 +74,7 @@ def _run_case(name, sp, cp, tp, expect_raise):
         )
     return ok
 
-
 def main():
-    print("test_assert_no_sp_cp: EAGLE3 SP allowed / CP forbidden")
     # (name, sp, cp, tp, expect_raise)
     cases = [
         # SP now allowed at TP>1 (the whole point of the change) -> NO raise
@@ -116,15 +93,10 @@ def main():
             _run_case(name, sp, cp, tp, expect_raise)
         except AssertionError as e:
             all_ok = False
-            print(f"    !! {e}")
 
-    print("-" * 60)
     if all_ok:
-        print("ALL PASS: SP is allowed (incl. TP>1); CP>1 still raises with a CP-only message.")
         return 0
-    print("FAILURES above.")
     return 1
-
 
 if __name__ == "__main__":
     sys.exit(main())

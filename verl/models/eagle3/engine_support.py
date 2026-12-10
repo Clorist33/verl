@@ -33,14 +33,12 @@ from verl.utils.device import get_device_id, get_device_name
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-
 def _unwrap_gpt(model_list):
     """Return the GPTModel-ish object owning decoder.layers from a Megatron module list."""
     from verl.models.eagle3.hidden_capture_mcore import _resolve_gpt_model
 
     # module list is one entry per virtual PP stage; PP=1 -> single entry
     return _resolve_gpt_model(model_list[0])
-
 
 def build_draft_hf_config(policy_hf_config, eagle3_cfg, pad_token_id=None):
     """Build the draft's HF config from the draft ckpt, recording the policy
@@ -60,20 +58,7 @@ def build_draft_hf_config(policy_hf_config, eagle3_cfg, pad_token_id=None):
     if eagle3_cfg.enable_vocab_compression and eagle3_cfg.draft_vocab_size > 0:
         draft_config.draft_vocab_size = eagle3_cfg.draft_vocab_size
 
-    # pad id, supplied by the caller when the draft ckpt does not carry one.
-    #
-    # The draft masks its loss positions with ``input_ids != pad_token_id``
-    # (draft_megatron.py) and falls back to 0 when the attribute is missing.
-    # verl-SpeCo resolves it identically -- config if present, else 0
-    # (base_trainer.py:397-405, eagle3_trainer_backend.py:749) -- so the mechanism
-    # matches; what differs is that a SpeCo deployment sets the id in its model
-    # config, while Qwen3's converted draft ckpt has none.
-    #
-    # Left at 0 the mask drops every position holding token id 0, which is '!' in
-    # Qwen3, while the real pad token trains as if it were content. Both are
-    # silent. Note the id must come from the *tokenizer* (151643,
-    # <|endoftext|>): the policy's HF config has no pad_token_id either, and its
-    # eos (151645, <|im_end|>) is ordinary content that must stay in the loss.
+    # Use the tokenizer pad id; token 0 may be valid content.
     if getattr(draft_config, "pad_token_id", None) is None:
         if pad_token_id is not None:
             draft_config.pad_token_id = int(pad_token_id)
@@ -90,7 +75,6 @@ def build_draft_hf_config(policy_hf_config, eagle3_cfg, pad_token_id=None):
             )
     return draft_config
 
-
 def build_draft_module(policy_hf_config, eagle3_cfg, device, dtype=torch.bfloat16,
                        num_aux_hidden_states=None, pad_token_id=None):
     """Construct the draft (``MegatronEagle3DraftModel``), load ckpt weights + vocab mapping.
@@ -104,7 +88,6 @@ def build_draft_module(policy_hf_config, eagle3_cfg, device, dtype=torch.bfloat1
         num_aux_hidden_states=num_aux_hidden_states,
     )
 
-
 def _get_rope_theta(hf_config, default: float = 10000.0) -> float:
     """Read rope_theta across transformers versions (flat vs nested rope_parameters)."""
     val = getattr(hf_config, "rope_theta", None)
@@ -114,7 +97,6 @@ def _get_rope_theta(hf_config, default: float = 10000.0) -> float:
     if isinstance(rope_params, dict) and rope_params.get("rope_theta") is not None:
         return rope_params["rope_theta"]
     return default
-
 
 def _resolve_draft_tp_plan(requested_draft_tp, num_query_groups):
     """Decide the draft's TP degree + process group.
@@ -198,7 +180,6 @@ def _resolve_draft_tp_plan(requested_draft_tp, num_query_groups):
     )
     return draft_tp, my_group, pgc
 
-
 def _build_draft_transformer_config(draft_hf_config, policy_hf_config, param_dtype,
                                     draft_tp_size=None):
     """Build the draft's Megatron ``TransformerConfig`` from its HF config.
@@ -255,7 +236,6 @@ def _build_draft_transformer_config(draft_hf_config, policy_hf_config, param_dty
         config.use_flash_attn = True
     return config
 
-
 def _build_megatron_draft(policy_hf_config, eagle3_cfg, device, dtype=torch.bfloat16,
                           num_aux_hidden_states=None, pad_token_id=None):
     """Construct the MegatronModule draft (TP-sharded backbone).
@@ -264,38 +244,21 @@ def _build_megatron_draft(policy_hf_config, eagle3_cfg, device, dtype=torch.bflo
     Step 6; until then the backbone starts from random init (a warning is logged).
     The (B,S,H)<->(S,B,H) + dict-return forward adaptation is Step 5.
     """
-    logger.warning("-" * 50)
-    logger.warning("DRAFT-TRAIN: _build_megatron_draft called, draft_path=%r", eagle3_cfg.draft_model_path)
-    logger.warning("-" * 50)
+    logger.debug("Building Megatron draft from %r", eagle3_cfg.draft_model_path)
     from verl.models.eagle3.draft_megatron import MegatronEagle3DraftModel
-
-    # ===============================================
-    # Step 1: build the draft's HF config
     draft_hf_config = build_draft_hf_config(policy_hf_config, eagle3_cfg, pad_token_id=pad_token_id)
-
-    # ===============================================
-    # Step 2: extract the key dimensions
     num_aux = num_aux_hidden_states or getattr(draft_hf_config, "num_aux_hidden_states", 3)
     target_hidden = getattr(draft_hf_config, "target_hidden_size", policy_hf_config.hidden_size)
     draft_vocab = getattr(draft_hf_config, "draft_vocab_size", draft_hf_config.vocab_size)
     num_groups = getattr(draft_hf_config, "num_key_value_heads", draft_hf_config.num_attention_heads)
-
-    # ===============================================
-    # Step 3: resolve the draft TP degree and its process group
     # Resolve the draft TP degree + (optional) dedicated sub-group. DRAFT_TP=0 -> auto
     # (policy TP, capped to a divisor of num_query_groups); reuses the global group when
     # draft_tp == policy_tp.
     requested_tp = getattr(eagle3_cfg, "draft_tensor_parallel_size", 0)
     draft_tp_size, tp_group, pg_collection = _resolve_draft_tp_plan(requested_tp, num_groups)
-
-    # ===============================================
-    # Step 4: build the draft TransformerConfig (HF config -> Megatron TransformerConfig)
     tf_config = _build_draft_transformer_config(
         draft_hf_config, policy_hf_config, dtype, draft_tp_size=draft_tp_size
     )
-
-    # ===============================================
-    # Step 5: instantiate MegatronEagle3DraftModel
     draft = MegatronEagle3DraftModel(
         config=tf_config,
         vocab_size=draft_hf_config.vocab_size,
@@ -319,15 +282,9 @@ def _build_megatron_draft(policy_hf_config, eagle3_cfg, device, dtype=torch.bflo
             lines = ["EAGLE3 draft structure (shapes):"]
             lines += [f"  {n:60s} {tuple(p.shape)}" for n, p in draft.named_parameters()]
             lines += [f"  {n:60s} (buffer) {tuple(b.shape)}" for n, b in draft.named_buffers()]
-            logger.warning("\n".join(lines))
-
-
-    # ===============================================
-    # Step 6: load the HF draft weights and TP-shard them
+            logger.debug("\n".join(lines))
     # Reads HF-format safetensors from eagle3.draft_model_path, applies QKV/gate-up
     # fusion, TP-shards, and loads into the Megatron module.
-
-    # Step 6: load + TP-shard the HF draft ckpt (fuses q/k/v + gate/up, shards col/row).
     # embed_tokens is injected from the policy + frozen AFTER this (missing is expected).
     # tp_group=None -> the loader uses the global TP group (draft_tp == policy_tp).
     # A load failure MUST stop training: silently falling back to a random-init draft
@@ -339,12 +296,8 @@ def _build_megatron_draft(policy_hf_config, eagle3_cfg, device, dtype=torch.bflo
         "eagle3: MEGATRON draft load weight (TP=%d, num_aux=%d, draft_vocab=%d)",
         tf_config.tensor_model_parallel_size, num_aux, draft_vocab,
     )
-    logger.warning("-" * 50)
-    logger.warning("DRAFT-TRAIN: draft module built successfully, num_params=%d",
-                   sum(p.numel() for p in draft.parameters()))
-    logger.warning("-" * 50)
+    logger.info("Built EAGLE3 draft with %d parameters", sum(p.numel() for p in draft.parameters()))
     return draft
-
 
 class Eagle3TrainingState:
     """Holds the draft module, its optimizer, and the hidden-capture handle.
@@ -385,7 +338,6 @@ class Eagle3TrainingState:
         # step successfully.  Used by get_per_tensor_param to skip the draft
         # weight export on steps where draft was not trained.
         self.last_trained_global_step: int = -1
-
 
 def _inject_and_freeze_draft_embed(draft_raw, gpt) -> bool:
     """Copy the policy's token embedding into the draft and FREEZE it.
@@ -455,45 +407,13 @@ def _inject_and_freeze_draft_embed(draft_raw, gpt) -> bool:
     )
     return True
 
-
 def _assert_no_sp_cp(gpt) -> None:
-    """Hard-forbid Context Parallel for EAGLE3 (SP is now supported).
-
-    EAGLE3 hidden capture records the policy decoder activations and reconstructs
-    full ``[B, S, *]`` sequences.
-
-    - SP (sequence parallel): NOW SUPPORTED. eagle3_patch._postprocess gathers the
-      SP-sharded ``(S/TP, B, H)`` capture back to full ``(S, B, H)`` via
-      ``gather_from_sequence_parallel_region`` before feeding the draft. Megatron MoE
-      training also REQUIRES SP when TP>1 (moe_layer raises otherwise), so SP=True is
-      the correct setting for MoE policies. [changed 2026-08-11]
-    - CP (context parallel): STILL FORBIDDEN. _postprocess has no CP-dim gather, so
-      CP>1 would train the draft on mis-sliced hidden. Keep CP=1.
-
-    Fix at the launch script:
-      actor_rollout_ref.actor.megatron.context_parallel_size=1
-    """
+    """Require CP=1; SP shards are gathered during feature collection."""
     from megatron.core import parallel_state as mpu
 
-    pcfg = getattr(gpt, "config", None)
-    sp = bool(getattr(pcfg, "sequence_parallel", False)) if pcfg is not None else False
     cp = mpu.get_context_parallel_world_size()
-    tp = mpu.get_tensor_model_parallel_world_size()
 
     problems = []
-    # ---- [DEPRECATED 2026-08-11] SP check removed ----
-    # The old logic forbade SP. But eagle3_patch._postprocess implements the SP gather
-    # (gather_from_sequence_parallel_region takes (S/TP,B,H) -> (S,B,H)), and Megatron MoE
-    # training requires SP on when TP>1 -- without it the allgather dispatcher produces
-    # wrong values. So SP is now allowed.
-    # if sp:
-    #     problems.append(
-    #         f"sequence_parallel=True (TP={tp}) scatters captured activations across TP "
-    #         "ranks on the sequence dim. Set actor_rollout_ref.actor.megatron.sequence_parallel=False."
-    #     )
-    _ = sp  # SP is supported now (see above); keep the variable to avoid an unused warning
-    # CP stays disabled: _postprocess only handles the SP sequence gather, not CP's
-    # sequence split.
     if cp > 1:
         problems.append(
             f"context_parallel_size={cp} splits the sequence across CP ranks. EAGLE3 hidden "
@@ -505,7 +425,6 @@ def _assert_no_sp_cp(gpt) -> None:
             + " ".join(problems)
         )
 
-
 def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3TrainingState]:
     """Build draft + independent optimizer + capture + patch. Call in engine.initialize()
     AFTER the policy module/optimizer are built. Returns the state (or None if disabled).
@@ -515,12 +434,7 @@ def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3Training
     from megatron.core import parallel_state as mpu
 
     eagle3_cfg = engine.model_config.eagle3
-    logger.warning(
-        "EAGLE3-DIAG[setup]: called. eagle3_is_none=%s enable_train=%s",
-        eagle3_cfg is None, getattr(eagle3_cfg, "enable_train", "N/A"),
-    )
     if not (eagle3_cfg is not None and eagle3_cfg.enable_train):
-        logger.warning("EAGLE3-DIAG[setup]: EARLY RETURN (enable_train falsy) -> draft NOT set up")
         return None
 
     # ---- PP=1 gate (deferred from config __post_init__) ----
@@ -530,7 +444,6 @@ def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3Training
             f"EAGLE3 first version supports PP=1 only (got pipeline_model_parallel_size={pp_size}). "
             "Set model.eagle3.allow_pp_gt_1=True once P4 cross-stage hidden transfer lands."
         )
-    logger.warning("EAGLE3-DIAG[setup]: passed PP gate, building draft now (pp=%d)", pp_size)
 
     from verl.models.eagle3.hidden_capture_mcore import Eagle3HiddenCapture, resolve_capture_layer_ids
     from verl.models.mcore.eagle3_patch import patch_eagle3_postprocess
@@ -545,70 +458,30 @@ def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3Training
 
     gpt = _unwrap_gpt(policy_module_list)
 
-    # ---- [DEPRECATED 2026-08-11] EAGLE3 workaround: force sequence_parallel=False ----
-    # The old logic forced SP off (see the old _assert_no_sp_cp note: capturing SP-sharded
-    # activations trained incorrectly). That conflicts with Megatron's MoE training guard
-    # (moe_layer.py raises on training+TP>1+SP=False), and _postprocess does implement the
-    # SP gather, so SP=True is supportable. The forced override is gone.
-    # pcfg = getattr(gpt, "config", None)
-    # if pcfg is not None and hasattr(pcfg, "sequence_parallel"):
-    #     pcfg.sequence_parallel = False
-
     # ---- hard gate: forbid CP (SP is allowed now; CP has no matching gather) ----
     _assert_no_sp_cp(gpt)
 
     num_layers = len(gpt.decoder.layers)
-
-    # =================================================
-    # Decide which policy layers to capture hidden states from.
-    # Priority: ckpt > config > default formula.
-    ckpt_ids = _draft_ckpt_layer_ids(engine.model_config.eagle3)                                          # from the draft ckpt
-    config_ids = list(eagle3_cfg.capture_layer_ids) if eagle3_cfg.capture_layer_ids else None             # from config
-    layer_ids = resolve_capture_layer_ids(num_layers, config_ids=config_ids, ckpt_ids=ckpt_ids)           # falls back to the default formula
-
-    # =================================================
+    # Resolve capture layers in checkpoint, config, default order.
+    ckpt_ids = _draft_ckpt_layer_ids(engine.model_config.eagle3)
+    config_ids = list(eagle3_cfg.capture_layer_ids) if eagle3_cfg.capture_layer_ids else None
+    layer_ids = resolve_capture_layer_ids(num_layers, config_ids=config_ids, ckpt_ids=ckpt_ids)
     # Build the draft module (num_aux = #capture layers, needed by the Megatron draft's fc dim)
     draft_raw = build_draft_module(
         engine.model_config.hf_config, eagle3_cfg, device, dtype=param_dtype,
         num_aux_hidden_states=len(layer_ids),
         pad_token_id=getattr(getattr(engine.model_config, "tokenizer", None), "pad_token_id", None),
     )
-
-    # =================================================
-    # Share and freeze the policy embedding.
-    # EAGLE3 shares the target's token embedding: inject the policy embedding into the
-    # draft and FREEZE it. Must run BEFORE _build_draft_optimizer so the frozen embed is
-    # excluded by its requires_grad filter (drops ~311M params + their AdamW state).
+    # Freeze the policy embedding copy before constructing the draft optimizer.
     _inject_and_freeze_draft_embed(draft_raw, gpt)
-
-
-    # =================================================
-    # Optional activation checkpointing for the draft forward (saves draft activation memory).
-    #
-    # NOTE: this flag currently has NO effect. It used to be consumed by the nn.Module
-    # draft (draft_mcore.forward), which has been removed, and MegatronEagle3DraftModel
-    # does not implement forward checkpointing. The attribute is still set so it takes
-    # effect as soon as draft_megatron gains checkpoint support, but enabling it today
-    # saves no memory -- hence the warning, so nobody assumes checkpointing is active.
     if getattr(eagle3_cfg, "draft_forward_checkpoint", False):
-        draft_raw._use_forward_checkpoint = True
         logger.warning(
-            "eagle3: draft_forward_checkpoint=True but the Megatron draft does not implement "
-            "forward checkpointing yet; the flag has no effect (draft activation memory is "
-            "unchanged)."
+            "eagle3: draft_forward_checkpoint is not supported by the Megatron draft; ignoring it."
         )
-
-
-    # =================================================
-    # DDP wrap for data parallelism (draft is small; replicated, no TP)
+    # Replicate the draft across the data-parallel group.
     draft_module = _wrap_draft_ddp(draft_raw)
-
-
-    # =================================================
     # Build the draft's own optimizer
     draft_optimizer = _build_draft_optimizer(draft_module, eagle3_cfg)
-
-    # =================================================
     # Attach hidden capture to the policy layers and patch _postprocess (the loss
     # computation lives there too).
     capture = Eagle3HiddenCapture(gpt, capture_layer_ids=layer_ids).register()
@@ -618,8 +491,6 @@ def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3Training
         gamma=0.8,
         temperature=1.0,
     )
-
-    # =================================================
     # Wrap everything into Eagle3TrainingState and return
     state = Eagle3TrainingState()
     state.draft_module = draft_module
@@ -638,7 +509,6 @@ def setup_eagle3_training(engine, policy_module_list) -> Optional[Eagle3Training
                 layer_ids, eagle3_cfg.ttt_length, num_layers, state.optim_offload)
     return state
 
-
 def _draft_ckpt_layer_ids(eagle3_cfg):
     """Read eagle_aux_hidden_state_layer_ids from the draft ckpt config, if present."""
     try:
@@ -652,7 +522,6 @@ def _draft_ckpt_layer_ids(eagle3_cfg):
     except Exception:
         pass
     return None
-
 
 def _wrap_draft_ddp(draft_raw):
     """Wrap the draft in torch DDP over the data-parallel group (if distributed)."""
@@ -670,7 +539,6 @@ def _wrap_draft_ddp(draft_raw):
     return torch.nn.parallel.DistributedDataParallel(
         draft_raw, device_ids=device_ids, process_group=dp_group, find_unused_parameters=False
     )
-
 
 def _build_draft_optimizer(draft_module, eagle3_cfg):
     """Build AdamW with FP32 master weights for a mixed-precision draft.
@@ -704,7 +572,6 @@ def _build_draft_optimizer(draft_module, eagle3_cfg):
         optimizer._eagle3_master_params = optim_params
     return optimizer
 
-
 @torch.no_grad()
 def _sync_draft_grads_to_master(optimizer) -> None:
     """Copy reduced model gradients to FP32 optimizer parameters."""
@@ -720,7 +587,6 @@ def _sync_draft_grads_to_master(optimizer) -> None:
                 device=master_param.device, dtype=torch.float32
             )
 
-
 @torch.no_grad()
 def _sync_draft_master_to_model(optimizer) -> None:
     """Publish an FP32 optimizer step back to the bf16 forward parameters."""
@@ -730,7 +596,6 @@ def _sync_draft_master_to_model(optimizer) -> None:
         return
     for model_param, master_param in zip(model_params, master_params, strict=True):
         model_param.copy_(master_param.to(device=model_param.device, dtype=model_param.dtype))
-
 
 @torch.no_grad()
 def sync_draft_model_to_master(optimizer) -> None:
@@ -742,14 +607,12 @@ def sync_draft_model_to_master(optimizer) -> None:
     for model_param, master_param in zip(model_params, master_params, strict=True):
         master_param.copy_(model_param.detach().to(device=master_param.device, dtype=torch.float32))
 
-
 def draft_optimizer_master_state(optimizer):
     """Return FP32 master weights for checkpointing, or ``None`` in FP32 mode."""
     master_params = getattr(optimizer, "_eagle3_master_params", None)
     if master_params is None:
         return None
     return [param.detach().cpu() for param in master_params]
-
 
 @torch.no_grad()
 def load_draft_optimizer_master_state(optimizer, saved_master_params) -> bool:
@@ -773,7 +636,6 @@ def load_draft_optimizer_master_state(optimizer, saved_master_params) -> bool:
         master_param.copy_(saved.to(device=master_param.device, dtype=torch.float32))
     _sync_draft_master_to_model(optimizer)
     return True
-
 
 def _build_draft_lr_scheduler(optimizer, eagle3_cfg):
     """Build a LR scheduler for the draft optimizer.
@@ -833,14 +695,12 @@ def _build_draft_lr_scheduler(optimizer, eagle3_cfg):
 
     raise ValueError(f"eagle3: unknown draft_lr_scheduler_type {stype!r}; choose constant/cosine/global_cosine")
 
-
 def unwrap_draft(draft_module):
     """Return the underlying draft nn.Module (strip DDP ``module.`` wrapping)."""
     m = draft_module
     while hasattr(m, "module") and not hasattr(m, "lm_head"):
         m = m.module
     return m
-
 
 def _cast_draft_export_tensor(tensor: torch.Tensor, dtype=None) -> torch.Tensor:
     """Cast floating-point draft weights while preserving mapping tensor dtypes.
@@ -853,11 +713,9 @@ def _cast_draft_export_tensor(tensor: torch.Tensor, dtype=None) -> torch.Tensor:
         return tensor.to(dtype)
     return tensor
 
-
 def _is_shared_draft_weight(name: str) -> bool:
     """Weights owned by the target model after vLLM EAGLE initialization."""
     return name == "embed_tokens.weight"
-
 
 def export_draft_weights(state, dtype=None):
     """Yield ``("draft." + name, tensor)`` for every draft parameter + buffer.
@@ -923,7 +781,6 @@ def export_draft_weights(state, dtype=None):
         t = _cast_draft_export_tensor(tensor, dtype)
         yield f"draft.{name}", t
 
-
 @torch.no_grad()
 def _offload_draft_optimizer(optimizer):
     """Move FP32 master weights and AdamW moments to CPU between draft steps.
@@ -941,7 +798,6 @@ def _offload_draft_optimizer(optimizer):
         if "exp_avg_sq" in v and v["exp_avg_sq"] is not None:
             v["exp_avg_sq"] = v["exp_avg_sq"].to("cpu", non_blocking=True)
 
-
 @torch.no_grad()
 def _load_draft_optimizer(optimizer):
     """Bring FP32 master weights and AdamW moments to the draft device."""
@@ -956,7 +812,6 @@ def _load_draft_optimizer(optimizer):
             v["exp_avg"] = v["exp_avg"].to(dev, non_blocking=True)
         if "exp_avg_sq" in v and v["exp_avg_sq"] is not None:
             v["exp_avg_sq"] = v["exp_avg_sq"].to(dev, non_blocking=True)
-
 
 def eagle3_backward_step(engine) -> Optional[float]:
     """Backward the stashed L_draft and step the draft optimizer. Call right after
@@ -1017,7 +872,7 @@ def eagle3_backward_step(engine) -> Optional[float]:
     if _last_step is not None:
         state.last_trained_global_step = int(_last_step)
 
-    logger.warning("DRAFT-METRIC: draft_loss=%f lr=%.2e",
+    logger.info("DRAFT-METRIC: draft_loss=%f lr=%.2e",
                    draft_loss.item(),
                    state.draft_optimizer.param_groups[0]["lr"])
     return float(draft_loss.detach().item())

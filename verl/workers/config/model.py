@@ -25,7 +25,6 @@ from verl.utils.model import get_generation_config, update_model_config
 
 __all__ = ["HFModelConfig", "MtpConfig", "Eagle3Config"]
 
-
 @dataclass
 class MtpConfig(BaseConfig):
     """
@@ -66,13 +65,12 @@ class MtpConfig(BaseConfig):
     method: str = "mtp"
     num_speculative_tokens: int = 1
 
-
 @dataclass
 class Eagle3Config(BaseConfig):
     """EAGLE3 online speculative-decoding / draft-model training config.
 
     4.0: Megatron training backend + draft-independent optimizer + optional
-    vocab compression. See eagle3_开发方案设计4.0.html section 3 for field docs.
+    vocab compression.
     """
 
     _mutable_fields = {"enable"}
@@ -213,7 +211,6 @@ class Eagle3Config(BaseConfig):
             )
         # NOTE: PP>1 vs allow_pp_gt_1 gate needs the Megatron parallel size, which is
         # not visible here; it is enforced at engine initialize() (P2). See design 3.④.
-
 
 @dataclass
 class HFModelConfig(BaseConfig):
@@ -394,7 +391,6 @@ class HFModelConfig(BaseConfig):
                 self.hf_config.text_config.mtp_num_hidden_layers = 0
 
         # EAGLE3 and MTP both patch GPTModel._postprocess during training; they cannot
-        # be enabled together. See eagle3_开发方案设计4.0.html section 3 (__post_init__ rule ④).
         if self.eagle3.enable_train and self.mtp.enable:
             raise ValueError(
                 "EAGLE3 draft training (model.eagle3.enable_train=True) is mutually exclusive "

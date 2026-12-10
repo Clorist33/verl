@@ -29,14 +29,14 @@ cd ..
 
 if [ $USE_MEGATRON -eq 1 ]; then
     echo "4. install Megatron & MindSpeed"
-    # 下载 MindSpeed，切换到指定 commit-id，并下载 Megatron-LM
+    # Download MindSpeed and Megatron-LM at the specified commits.
     git clone https://gitcode.com/Ascend/MindSpeed.git
     cd MindSpeed && git checkout core_r0.16.0 && cd ..
     git clone --depth 1 --branch core_r0.16.0 https://github.com/NVIDIA/Megatron-LM.git
-    # 安装 Megatron & MindSpeed
+    # Install Megatron and MindSpeed.
     pip install -e Megatron-LM
     pip install -e MindSpeed
-    # 安装 mbridge
+    # Install mbridge.
     pip install mbridge
 fi
 

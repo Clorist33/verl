@@ -75,7 +75,6 @@ from .utils import set_random_seed
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-
 class MegatronEngine(BaseEngine):
     def __init__(
         self,
@@ -453,15 +452,8 @@ class MegatronEngine(BaseEngine):
         self.optimizer = self._build_optimizer()
         self.lr_scheduler = self._build_lr_scheduler()
 
-        # EAGLE3 draft training: build self-written draft + independent optimizer +
-        # hidden capture + _postprocess patch (PP=1 gate enforced inside).
+        # Attach the independently trained draft after policy initialization.
         _e3 = getattr(self.model_config, "eagle3", None)
-        logger.warning(
-            "EAGLE3-DIAG[init]: forward_only=%s eagle3_is_none=%s enable_train=%s enable_rollout=%s draft_path=%r",
-            self.engine_config.forward_only, _e3 is None,
-            getattr(_e3, "enable_train", "N/A"), getattr(_e3, "enable_rollout", "N/A"),
-            getattr(_e3, "draft_model_path", "N/A"),
-        )
         if _e3 is not None and _e3.enable_train:
             from verl.models.eagle3.engine_support import setup_eagle3_training
 
@@ -708,23 +700,11 @@ class MegatronEngine(BaseEngine):
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         world = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
 
-        # DIAGNOSTIC: Check draft.state_dict() for None values
-        draft_sd = draft.state_dict()
-        logger.warning(f"EAGLE3-DEBUG [Rank {rank}]: draft.state_dict() has {len(draft_sd)} keys")
-        none_keys = []
-        for k, v in draft_sd.items():
-            if v is None:
-                logger.error(f"EAGLE3-ERROR [Rank {rank}]: parameter '{k}' is None!")
-                none_keys.append(k)
-            elif not isinstance(v, torch.Tensor):
-                logger.warning(f"EAGLE3-WARNING [Rank {rank}]: parameter '{k}' is not a Tensor (type={type(v)})")
-
-        if none_keys:
-            logger.error(f"EAGLE3-ERROR [Rank {rank}]: Found {len(none_keys)} None parameters: {none_keys}")
-
-        # Filter out None values to avoid detach() error
-        draft_state = {k: v.detach().to("cpu") for k, v in draft_sd.items() if v is not None and isinstance(v, torch.Tensor)}
-        logger.warning(f"EAGLE3-DEBUG [Rank {rank}]: After filtering, {len(draft_state)} valid parameters to save")
+        draft_state = {
+            key: value.detach().cpu()
+            for key, value in draft.state_dict().items()
+            if isinstance(value, torch.Tensor)
+        }
 
         payload = {
             "draft": draft_state,
@@ -759,7 +739,7 @@ class MegatronEngine(BaseEngine):
             unwrap_draft,
         )
 
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = torch.load(path, map_location="cpu", weights_only=True)
         world = torch.distributed.get_world_size() if torch.distributed.is_initialized() else 1
         saved_world = payload.get("world_size", world)
         if saved_world != world:
@@ -893,21 +873,9 @@ class MegatronEngine(BaseEngine):
             seq_length=1,  # the communication shape is obtained via p2p comm
             micro_batch_size=1,  # the communication shape is obtained via p2p comm
             forward_only=forward_only,
-        )            #  Megatron 的 PP 调度器
+        )
 
-        # EAGLE3: backward the stashed L_draft + step the independent draft optimizer.
-        # draft graph is rooted at the detached aux hidden, so it is independent of
-        # the policy backward above.
-        #
-        # 守卫是 `not forward_only`，所以只有训练步（train_batch，base.py:127）会进；
-        # 采集步（infer_batch，base.py:148，forward_only=True）不进 —— 采集只把 hidden
-        # 存到 host，不训 draft。
-        #
-        # v3 的 draft 训练不走这里：update_draft_deferred 在 update_actor 之后直接调
-        # train_draft_from_store -> eagle3_backward_step（deferred_training.py:415），
-        # 绕开整个 forward_backward_batch。训练步进到这里时 enable_draft_training=False，
-        # _postprocess 走 _eagle3_actor_only_step 没有 stash 任何 loss，drain 到空列表
-        # 直接返回 None。
+        # The deferred path owns draft training; this remains a legacy safeguard.
         if not forward_only and getattr(self, "_eagle3", None) is not None and self._eagle3.enabled:
             from verl.models.eagle3.engine_support import eagle3_backward_step
 
@@ -917,9 +885,7 @@ class MegatronEngine(BaseEngine):
                     if "metrics" not in losses_reduced[0]:
                         losses_reduced[0]["metrics"] = {}
                     losses_reduced[0]["metrics"]["draft_loss"] = draft_loss_val
-                    logger.warning("-" * 50)
                     logger.warning("DRAFT-METRIC: draft_loss written to metrics = %f", draft_loss_val)
-                    logger.warning("-" * 50)
 
         if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,
@@ -965,12 +931,14 @@ class MegatronEngine(BaseEngine):
         non_merge_lora_sync = self.peft_cls is not None and not self.model_config.lora.get("merge", False)
         adapter_only = base_sync_done and non_merge_lora_sync
 
-        logger.warning(f"🔥 get_per_tensor_param: base_sync_done={base_sync_done}, non_merge_lora_sync={non_merge_lora_sync}, adapter_only={adapter_only}")
+        logger.debug(
+            "Exporting parameters: base_sync_done=%s, non_merge_lora=%s, adapter_only=%s",
+            base_sync_done, non_merge_lora_sync, adapter_only,
+        )
 
         if non_merge_lora_sync:
             peft_config = build_peft_config_for_vllm(self.model_config.lora)
         # when lora adapter only, we only load adapter weights when base sync is done, otherwise load all weights
-        logger.warning(f"🔥 Calling load_megatron_model_to_gpu with load_frozen_params={not adapter_only}")
         load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
         if self.vanilla_bridge:
             per_tensor_param = self.bridge.export_weights(self.module)
@@ -989,19 +957,7 @@ class MegatronEngine(BaseEngine):
 
             per_tensor_param = export_qat_weights(per_tensor_param, self.module, self._qat_config.mode, self.bridge)
 
-        # EAGLE3: when the rollout engine hosts a drafter (enable_rollout=True),
-        # append the trained draft to the policy weight stream with a `draft.`
-        # prefix. The draft is NOT a policy submodule (it is held via a list wrapper
-        # in eagle3_patch to keep it out of named_parameters()), so the base export
-        # above never walks it and no detach/restore guard is needed.
-        #
-        # (#2) Only export draft weights when draft was actually trained this step
-        # (last_trained_global_step matches the current step). Exporting on steps
-        # where draft was skipped wastes bandwidth and lacks "trained or not"
-        # semantics -- mirrors SpeCo's maybe_publish guard (speco_worker.py:933).
-        # The current global_step comes from the weight-sync request. Do not read
-        # _eagle3_last_global_step here: it is updated only on draft-training steps
-        # and is therefore stale on every skipped step.
+        # Publish draft weights only after initialization or a successful update.
         if getattr(self, "_eagle3", None) is not None and self._eagle3.enabled:
             eagle3_cfg = getattr(self.model_config, "eagle3", None)
             if eagle3_cfg is not None and eagle3_cfg.enable_rollout:
@@ -1014,7 +970,7 @@ class MegatronEngine(BaseEngine):
                     or trained_step == current_step
                 )
                 if not should_export:
-                    logger.warning(
+                    logger.debug(
                         "EAGLE3: skipping draft weight export at step %s "
                         "(last trained at step %s) -- draft not updated this step.",
                         current_step, trained_step,
@@ -1023,29 +979,21 @@ class MegatronEngine(BaseEngine):
                     from itertools import chain
 
                     from verl.models.eagle3.engine_support import export_draft_weights, unwrap_draft
-
-                    logger.warning("-" * 50)
-                    logger.warning(
-                        "DRAFT-TRAIN: exporting draft weights to vLLM, "
-                        "eagle3.enabled=%s, enable_rollout=%s",
-                        self._eagle3.enabled,
-                        eagle3_cfg.enable_rollout,
-                    )
-                    logger.warning("-" * 50)
+                    logger.info("Exporting EAGLE3 draft weights at step %s", current_step)
 
                     # When adapter_only=True, frozen draft parameters may still be
                     # offloaded because the policy loader skips frozen parameters.
                     if adapter_only:
-                        logger.warning("adapter_only=True: loading draft params before export")
+                        logger.debug("Loading offloaded draft parameters before adapter export")
                         draft = unwrap_draft(self._eagle3.draft_module)
                         device_id = get_device_id()
                         for name, param in draft.named_parameters():
                             if param.device.type == "cpu":
-                                logger.warning("Loading draft param: %s, shape=%s", name, tuple(param.shape))
+                                logger.debug("Loading draft parameter %s with shape %s", name, tuple(param.shape))
                                 param.data = param.data.to(device_id, non_blocking=True)
                         for name, buf in draft.named_buffers():
                             if buf.device.type == "cpu":
-                                logger.warning("Loading draft buffer: %s, shape=%s", name, tuple(buf.shape))
+                                logger.debug("Loading draft buffer %s with shape %s", name, tuple(buf.shape))
                                 buf.data = buf.data.to(device_id, non_blocking=True)
 
                     per_tensor_param = chain(
@@ -1064,7 +1012,6 @@ class MegatronEngine(BaseEngine):
     def postprocess_micro_batch_func(self, output, data: TensorDict, forward_only: bool, loss_function):
         raise NotImplementedError("postprocess_micro_batch_func must be implemented in subclass")
 
-
 class EngineEvalModeCtx(BaseEngineCtx):
     def __init__(self, engine: MegatronEngine, **kwargs):
         super().__init__(engine=engine, mode="eval", **kwargs)
@@ -1079,7 +1026,6 @@ class EngineEvalModeCtx(BaseEngineCtx):
     def __exit__(self, exc_type, exc_value, traceback):
         assert isinstance(self.engine, MegatronEngine)
         super().__exit__(exc_type, exc_value, traceback)
-
 
 class EngineTrainModeCtx(BaseEngineCtx):
     def __init__(self, engine: MegatronEngine, **kwargs):
@@ -1097,7 +1043,6 @@ class EngineTrainModeCtx(BaseEngineCtx):
         if self.zero_grad_on_exit or exc_type is not None:
             self.engine.optimizer_zero_grad()
         super().__exit__(exc_type, exc_value, traceback)
-
 
 @EngineRegistry.register(model_type="language_model", backend="megatron")
 class MegatronEngineWithLMHead(MegatronEngine):
@@ -1210,25 +1155,9 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         unwrapped_model = unwrap_model(model)
 
-        # === EAGLE3 串行训练：把标志挂到模型实例上 ===
-        # eagle3_patch 的 _postprocess 路由需要这个标志，但 Megatron 的
-        # forward 签名不会把它透传下去（extra_block_kwargs 是 decoder 层的
-        # kwargs，不含这些自定义标志）。这里直接挂到 unwrapped model 上，
-        # 由 _megatron_gptmodel_postprocess_eagle3 从 self 读取。
-        #
-        # 只在 eagle3 训练已启用时挂，也只在那时要求 batch 里必须带这个键：
-        # _postprocess 的 patch 与 self._eagle3 一同安装（本文件 :465），所以只有
-        # 那种情况下才有消费者。forward_step 是所有前向的公共路径（infer_batch /
-        # train_batch / ref policy / validation 都经过），非 eagle3 训练的 batch 本来
-        # 就不带这个键，无条件要求会打断它们。
-        #
-        # 键缺失时报错而不是默认取值：默认 True 会让 actor 步白跑一次 draft 前向
-        # （显存翻倍，OOM），默认 False 会让 draft 整轮不训、指标恒空。两者都掩盖
-        # 真正发生的事——extra_info 跨进程传递、且被 kv_batch_put 整体重建过一次，
-        # 链路上任何一环丢键都该立刻暴露。
+        # Missing forward-mode flags indicate broken metadata propagation.
         _e3 = getattr(self, "_eagle3", None)
         if _e3 is not None and _e3.enabled:
-            # 用哨兵区分"键不存在"和"键存在且为 False"——tensordict_utils 没有 has_* 接口。
             _MISSING = object()
             _flag = tu.get_non_tensor_data(batch, key="enable_draft_training", default=_MISSING)
             if _flag is _MISSING:
@@ -1241,12 +1170,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 )
             unwrapped_model._eagle3_enable_draft_training = _flag
 
-        # === EAGLE3 v3 延后训练：采集模式 ===
-        # 只在 compute_log_prob 那次前向上打开。打开时 _postprocess 走
-        # _eagle3_collect_features_step：采特征、不训 draft，真正的训练由
-        # update_actor 之后的 train_draft_from_store 完成。
-        # store 与采集配置挂在 engine 的 _eagle3 上，这里转挂到模型实例，
-        # 因为 _postprocess 只能从 self 读。
         _collect_only = tu.get_non_tensor_data(batch, key="eagle3_collect_only", default=False)
         unwrapped_model._eagle3_collect_only = bool(_collect_only and _e3 is not None and _e3.enabled)
         if unwrapped_model._eagle3_collect_only:
@@ -1387,13 +1310,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
             # TODO(baiyan): How to support hybrid context parallel with dp_group,
             # now the dp_group is not used, so just leave it as is, but what if we need to use it?
 
-            # 注意（EAGLE3）：这里**不要**特判去聚合 draft loss。
-            # Draft 的 backward + optimizer.step() 由 forward_backward_batch 末尾的
-            # eagle3_backward_step() 统一完成（见本文件 ~L892），它通过 drain_draft_losses()
-            # 取走并清空 _eagle3_draft_losses。若在这里（每个 micro-batch 的 loss_func 内）
-            # 提前 clear，等 eagle3_backward_step 来 drain 时列表已空 -> 直接 return None
-            # -> draft 永不 backward、永不更新，且静默上报成功。
-            # 详见：开发过程记录/串行训练/优化15。
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
             # scale loss by num_micro_batch because megatron will scale loss
             # by n_micro_batch inside pp schedule
@@ -1470,7 +1386,6 @@ class MegatronEngineWithLMHead(MegatronEngine):
 
         # return loss and stats
         return scaled_loss, output
-
 
 @EngineRegistry.register(model_type="value_model", backend="megatron")
 class MegatronEngineWithValueHead(MegatronEngineWithLMHead):

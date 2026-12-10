@@ -26,7 +26,6 @@ from tensordict import TensorDict
 from verl.utils.device import get_device_name, get_vendor
 from verl.utils.tensordict_utils import maybe_fix_3d_position_ids
 
-
 class BaseEngine:
     """
     Abstract base class defining the interface for model training engines. Interface is subject to
@@ -145,7 +144,7 @@ class BaseEngine:
         maybe_fix_3d_position_ids(data)
 
         with torch.no_grad():
-            outputs = self.forward_backward_batch(data, loss_function, forward_only=True)   # 跳转到transformer_impl.py 的 forward_backward_batch(forward_only=True)
+            outputs = self.forward_backward_batch(data, loss_function, forward_only=True)
         return outputs
 
     def get_per_tensor_param(self) -> tuple[Generator[tuple[str, torch.Tensor], None, None], Optional[dict]]:
@@ -246,7 +245,6 @@ class BaseEngine:
         """
         return nullcontext()
 
-
 class BaseEngineCtx:
     def __init__(self, engine: BaseEngine, mode, **kwargs):
         """Base Engine context that handles load and offload
@@ -284,7 +282,6 @@ class BaseEngineCtx:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._context_switch("cpu")
         self.engine.mode = None
-
 
 class EngineRegistry:
     """

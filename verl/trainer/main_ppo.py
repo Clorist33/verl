@@ -29,7 +29,6 @@ from verl.utils.logging_utils import configure_verl_logging
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
-
 # Define a function to run the PPO-like training process
 def run_ppo(config, task_runner_class) -> None:
     """Initialize Ray cluster and run distributed PPO training process.
@@ -90,8 +89,8 @@ def run_ppo(config, task_runner_class) -> None:
         )
         runner = task_runner_class.options(runtime_env={"nsight": nsight_options}).remote()
     else:
-        runner = task_runner_class.remote()    # 创建远程 TaskRunner（Ray remote actor），因为传入的task_runner_class=TaskRunnerV1，所以runner =TaskRunnerV1.remote()。整个训练循环运行在 Ray remote actor (TaskRunnerV1) 中，这是一个单独的进程
-    ray.get(runner.run.remote(config))         # 远程执行 run() 方法（阻塞等待完成），这里下一步会跳到TaskRunnerV1.run()
+        runner = task_runner_class.remote()
+    ray.get(runner.run.remote(config))
 
     # [Optional] get the path of the timeline trace file from the configuration, default to None
     # This file is used for performance analysis
@@ -99,8 +98,7 @@ def run_ppo(config, task_runner_class) -> None:
     if timeline_json_file:
         ray.timeline(filename=timeline_json_file)
 
-
-@ray.remote    # Ray 会把下面的Class包装成一个 Actor Class。这个 Actor 类：可以运行在 Ray 集群的某个 worker 上 有自己的进程、有自己的状态
+@ray.remote
 class TaskRunnerV1:
     """V1 TaskRunner for PPO training."""
 
@@ -139,8 +137,7 @@ class TaskRunnerV1:
 
         from verl.trainer.ppo.v1 import get_trainer_cls
 
-        trainer_cls = get_trainer_cls(config.trainer.v1.trainer_mode)    # /verl/verl/trainer/config/ppo_trainer.yaml 里trainer_mode默认sync
-                                                                         # get_trainer_cls 返回一个TRAINER_REGISTRY[config.trainer.v1.trainer_mode]
+        trainer_cls = get_trainer_cls(config.trainer.v1.trainer_mode)
 
         config.transfer_queue.enable = True
         pprint(OmegaConf.to_container(config, resolve=True))
@@ -151,10 +148,10 @@ class TaskRunnerV1:
         tq.init(config.transfer_queue)
         succeeded = False
         try:
-            self.trainer = trainer_cls(config=config)    # 创建trainer实例
-            self.trainer.init()                          # 初始化trainer(例如初始化分布式环境、创建模型、创建 optimizer、创建 rollout worker、装配 EAGLE3)
-            self.init_agent_loop_manager()               # 准备 rollout 侧（vLLM 引擎起来，加载 draft）。初始化agent_loop_manager，它负责管理生成轨迹（trajectory）的循环，管理rollout生成，负责怎么生成样本。这里面会调用build_eagle3_speculative_config：让 vLLM 以 method=eagle3 从磁盘加载 draft、挂 SpecDecodeStatLogger 
-            self.trainer.fit(self.agent_loop_manager)    # 开始训练循环，trainer负责怎么用agent_loop_manager生成的这些样本训练 PPO。训练阶段：循环跑 N 个 step
+            self.trainer = trainer_cls(config=config)
+            self.trainer.init()
+            self.init_agent_loop_manager()
+            self.trainer.fit(self.agent_loop_manager)
             succeeded = True
         finally:
             try:
@@ -163,7 +160,6 @@ class TaskRunnerV1:
                     tracking.finish(exit_code=0 if succeeded else 1)
             finally:
                 tq.close()
-
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)
 def main(config):
@@ -192,7 +188,6 @@ def main(config):
             "Please set `trainer.use_v1=True` in config to use V1 trainer."
         )
         run_ppo(config, task_runner_class=TaskRunner)
-
 
 if __name__ == "__main__":
     main()

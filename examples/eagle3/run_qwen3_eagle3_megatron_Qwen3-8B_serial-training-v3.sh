@@ -1,40 +1,11 @@
 #!/usr/bin/env bash
-# EAGLE3 | Qwen3-8B | 串行训练 V3（SpeCo 式搭车采集 + 延后训练）| Megatron | Ascend NPU
-# ===========================================================================
-# 串行训练的 V3 实现。早期 V1/V2（Actor 步 / Draft 步交替）的启动脚本已删除，
-# 下面保留两者的语义差异说明，因为配置口径变了。
-#
-# ---- V3 与 V1/V2 的语义差异（重要，配置口径变了）----
-#   V1/V2：Actor 步 / Draft 步交替，周期 k+1；Draft 步独立采一个 rollout batch
-#          （该次推理占 Draft 步 89% 时间，纯浪费）。total = actor + draft。
-#   V3   ：没有独立 Draft 步。每一步都是完整 Actor 步；每 k 步（global_steps % k == 0）
-#          额外做两件事，均不产生额外前向：
-#            ① compute_log_prob 那次前向里顺路采集 hidden 窗口（collect_plan/feature_store）
-#            ② update_actor 之后用采到的特征训 draft（frozen lm_head 重建 teacher）
-#          total_training_steps == actor_training_steps；draft 训练次数 = actor // k。
-#
-# ---- 本版包含的修复（相对 641a7c93 之前）----
-#   P0-1 (a01e5338): 配置校验对齐 v3（不再要求 k+1 整除，k=5/actor=100 可跑）
-#   P0-2 (a01e5338): draft DDP 就绪同步（某 rank 采空时全体跳过，防死锁）
-#   P1-1 (9196101d): draft 输入 token 相对 hidden 左移一位（EAGLE 对齐，
-#          与 vLLM 推理喂法一致；错位配对已实证会把接受率往下拉）
-#
-# ---- 本次验证要看的指标 ----
-#   draft/draft_loss           : 应从 ~2.x（窗口式采集的量纲）随训练缓慢下降
-#   rollout/mean_acceptance_length 等 spec 指标 : 至少不应随训练下降（P1-1 修复的验收点）
-#   drafter 采集日志           : [DRAFT-COLLECT] stashed N/M window(s)
-#   timing_s/update_draft      : 应远小于 v1/v2 的 Draft 步耗时（无额外 rollout/前向）
-#
-# Usage:
-#   bash examples/eagle3/run_qwen3_eagle3_megatron_Qwen3-8B_serial-training-v3.sh
-#   # 覆盖参数示例：
-#   ACTOR_TRAINING_STEPS=100 ACTOR_STEPS_PER_DRAFT_STEP=5 DRAFT_LR=1e-5 \
-#     bash examples/eagle3/run_qwen3_eagle3_megatron_Qwen3-8B_serial-training-v3.sh
-# ===========================================================================
+# Train the actor every step; collect features and train EAGLE3 every k steps.
+# Usage: bash examples/eagle3/run_qwen3_eagle3_megatron_Qwen3-8B_serial-training-v3.sh
+# Override ACTOR_TRAINING_STEPS and ACTOR_STEPS_PER_DRAFT_STEP as needed.
 set -xeuo pipefail
 
-# ===== 关键环境变量必须最先设置 =====
-export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}  #,8,9,10,11,12,13,14,15
+# Runtime and Ray settings.
+export ASCEND_RT_VISIBLE_DEVICES=${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15}
 export HCCL_CONNECT_TIMEOUT=1500
 export HCCL_HOST_SOCKET_PORT_RANGE=60000-60500
 export HCCL_NPU_SOCKET_PORT_RANGE=61000-62000
@@ -46,9 +17,6 @@ export HCCL_OP_EXPANSION_MODE=${HCCL_OP_EXPANSION_MODE:-AIV}
 export VLLM_USE_V1=1
 export VLLM_LOGGING_LEVEL=INFO
 
-# ============================================
-# Ray 集群预检查和启动
-# ============================================
 RAY_RUNNING=false
 if ray status >/dev/null 2>&1; then
     CURRENT_GPUS=$(python3 -c "import ray; ray.init(address='auto'); g=ray.cluster_resources().get('GPU',0); ray.shutdown(); print(g)" 2>/dev/null || echo "0")
@@ -66,42 +34,20 @@ if [ "$RAY_RUNNING" = false ]; then
     sleep 2
 fi
 
-# ===== 路径 =====
+# Model and experiment settings.
 POLICY_PATH=${POLICY_PATH:-/home/weight/Qwen3-8B}
 DRAFT_PATH=${DRAFT_PATH:-/home/weight/qwen3_8b_eagle3}
 
-# ===== 硬件（Qwen3-8B Dense: 16 卡, TP4 x DP4）=====
 NNODES=${NNODES:-1}
 NPUS_PER_NODE=${NPUS_PER_NODE:-16}
 
-# ===== EAGLE3 draft 训练总开关 =====
 DRAFT_ENABLE_TRAIN=${DRAFT_ENABLE_TRAIN:-True}
-EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-True}   # rollout 侧投机解码开启（要看接受率）
+EAGLE3_ENABLE_ROLLOUT=${EAGLE3_ENABLE_ROLLOUT:-True}
 TTT_LENGTH=${TTT_LENGTH:-1}
 
-# ===== V3 串行训练调度 =====
-# ACTOR_TRAINING_STEPS   : 总训练步数（v3: total == actor；每步都是完整 Actor 步）
-# ACTOR_STEPS_PER_DRAFT_STEP (k) : 每 k 步搭车训一次 draft（周期是 k，不是 v1/v2 的 k+1）。
-#   不整除只是最后一个不完整周期少训一次 draft，校验只警告不拦截（P0-1）。
-ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}       # 首轮验证默认 30 步（k=5 -> 6 次 draft 训练）
-# [扩数据量 20260908] k: 2 → 1，每步都训 draft
-#   除了把总训练量翻倍，k=1 还让 teacher 更新鲜：k=2 时 draft 拟合的是 2 步前
-#   policy 的分布，而 policy 每步都在动 —— 相当于在追一个移动目标。
-#   原值：ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-2}
+ACTOR_TRAINING_STEPS=${ACTOR_TRAINING_STEPS:-100}
 ACTOR_STEPS_PER_DRAFT_STEP=${ACTOR_STEPS_PER_DRAFT_STEP:-1}
 
-# ===== V3 采集计划参数（当前为代码默认值，记录在此备查）=====
-# 位置：verl/models/eagle3/collect_plan.py（对齐 verl-SpeCo speco_base.yaml:58-66）
-#   window_train_rows        = 512   每样本训练窗口行数（采 512+1 行，窗口起点 prompt_len-1）
-#   window_mode              = front 窗口贴 response 开头
-#   sample_rate              = 1.0   不抽样
-#   max_samples_per_replica  = 16    每 DP rank 每步最多采 16 条（CollectBudget 跨 micro-batch 记账）
-#   max_tokens_per_replica   = 16384 每 DP rank 每步 token 行数上限
-# 注意：response 长度 < 513 的样本会被长度门整条丢弃（[DRAFT-COLLECT] 日志可见通过率）。
-# 暂无 hydra 面板（engine_workers._eagle3_collect_config 读 actor_config.eagle3_collect，
-# ActorConfig 未定义该字段时走上述默认）；要改需改代码默认值。
-
-# ===== Draft 实现与优化器 =====
 DRAFT_TP=${DRAFT_TP:-1}
 DRAFT_LR=${DRAFT_LR:-1e-5}
 LOSS_WEIGHT=${LOSS_WEIGHT:-1.0}
@@ -110,114 +56,48 @@ ENABLE_VOCAB_COMPRESSION=${ENABLE_VOCAB_COMPRESSION:-True}
 DRAFT_VOCAB_SIZE=${DRAFT_VOCAB_SIZE:-32000}
 VOCAB_MAPPING_PATH=${VOCAB_MAPPING_PATH:-""}
 
-# ===== V3 draft 训练 batch / 内循环 =====
-# DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU: 前向分块大小（每块处理多少个 513 行窗口）。
-# DRAFT_STEPS_PER_TRIGGER (P1-2): 每次 draft 触发做多少次独立 optimizer step，
-#   每次从本步采集的窗口池随机抽 DRAFT_TRAIN_BATCH_SIZE_PER_GPU 个窗口。
-#   对标 verl-SpeCo speco_base.yaml 的 training.step=10 / batch_size_per_gpu=4。
-#   设为 1 可退回"每次触发只更新一次"，用于隔离 P1-1 对齐修复的单变量验证。
-# DRAFT_PPO_MINI_BATCH_SIZE: v1/v2 遗留参数，v3 路径不读，不再传。
 DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU=${DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU:-8}
-# [扩数据量 20260908] STEPS_PER_TRIGGER: 10 → 16
-#   原值 10 对标 SpeCo training.step=10，但那是配 16 个窗口的池子。
-#   池子扩到 64 后，要让它被完整取用一遍需要 64/4=16 步（每步抽 4 个）。
-#   原值：DRAFT_STEPS_PER_TRIGGER=${DRAFT_STEPS_PER_TRIGGER:-10}
 DRAFT_STEPS_PER_TRIGGER=${DRAFT_STEPS_PER_TRIGGER:-16}
-# TRAIN_BATCH_SIZE_PER_GPU 保持 4 不动：它直接决定 draft 前向的显存峰值
-# （logits 是 N x 513 x 32000 的 float），扩池子时不宜同时动它。
 DRAFT_TRAIN_BATCH_SIZE_PER_GPU=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU:-4}
 
-# ===== V3 采集配额（决定「池子有多大」，与上面「怎么消费池子」是两回事）=====
-# 采集发生在第 7 步 compute_log_prob 的前向里，过滤链是：
-#   长度门（response < 513 行整条丢弃）→ hash 抽样（sample_rate=1.0 时不生效）
-#   → 轮转分配 + 本参数的两个配额
-# 两个配额取先到者：
-#   DRAFT_COLLECT_MAX_SAMPLES : 每 rank 每步最多存几个窗口
-#   DRAFT_COLLECT_MAX_TOKENS  : 每 rank 每步最多存多少行（窗口数 x 513）
-# 代码默认 16 / 16384（collect_plan.py 的 DEFAULT_*，对标 verl-SpeCo）。注意
-# 16384/513≈31，所以默认下真正卡住采集的是 MAX_SAMPLES 而不是 MAX_TOKENS；
-# 调大 MAX_SAMPLES 时必须同步抬 MAX_TOKENS，否则会被后者截住。
-# 训练侧用不到池子外的数据：DRAFT_TRAIN_BATCH_SIZE_PER_GPU 设得比池子还大时，
-# 代码会退化成"每轮用全部窗口"，多设的部分没有意义。
-# [扩数据量 20260908] MAX_SAMPLES: 16 → 64，MAX_TOKENS: 16384 → 32832
-#   16 卡 TP=4 -> DP=4，一步 32 prompts x 8 responses = 256 条序列，每 rank 分 64 条。
-#   原值 16 只用掉其中 25%，其余 48 条序列的 hidden 白算了（采集是搭车在
-#   compute_log_prob 的前向里，那些 token 的 hidden 本来就已经产出）。
-#   64 = 每条序列都采一个窗口，是这个 sizing 下的天花板（再大也采不到）。
-#   MAX_TOKENS 必须同步抬到 64 x 513 = 32832，否则会变成新的瓶颈把采集截在 63 个。
-#   改 TRAIN_BATCH_SIZE / ROLLOUT_N / TRAIN_TP 时这两个值要重算。
-#   原值：DRAFT_COLLECT_MAX_SAMPLES=${DRAFT_COLLECT_MAX_SAMPLES:-16}
 #         DRAFT_COLLECT_MAX_TOKENS=${DRAFT_COLLECT_MAX_TOKENS:-16384}
 DRAFT_COLLECT_MAX_SAMPLES=${DRAFT_COLLECT_MAX_SAMPLES:-64}
 DRAFT_COLLECT_MAX_TOKENS=${DRAFT_COLLECT_MAX_TOKENS:-32832}
 
-# 采集窗口本身的形状（同为 collect_plan.py 的代码默认）：
-# DRAFT_COLLECT_WINDOW_ROWS : 每样本训练窗口的行数。实际存 N+1 行 —— 多出的一行
-#   给最后一个训练位置提供 next-token 目标。**它同时就是长度门**：response 短于
-#   N+1 行的样本被整条丢弃（不截断也不补齐），所以调小它能放宽长度门、让更多短
-#   样本入池；调大则相反，会筛掉更多样本。
-# DRAFT_COLLECT_WINDOW_MODE : front = 窗口贴 response 开头（起点 prompt_len-1，
-#   那个位置的 hidden 预测第一个 response token）；random = 按 hash 取确定性偏移，
-#   同一 (step, sample) 每次结果相同。长回答下 front 只会反复学开头那 512 行，
-#   random 能覆盖到中后段。
-# DRAFT_COLLECT_SAMPLE_RATE : <1.0 时按 hash 丢弃一部分候选（不是 RNG，可复现）。
-#   1.0 = 不抽样。配额已经在限流，一般不用动这个。
 DRAFT_COLLECT_WINDOW_ROWS=${DRAFT_COLLECT_WINDOW_ROWS:-512}
-# [扩数据量 20260908] WINDOW_MODE: front → random
-#   response 实测均长约 7800 行，front 只取开头 513 行 = 每条序列只学了 6.6%，
-#   后面 93% 的 token draft 从未见过。而投机解码的接受率在长生成里才吃紧。
-#   random 的偏移是 _hash_int(f"{sample_key}:window", ...)，sample_key 含
-#   global_step（collect_plan.py:245），所以同一条 prompt 在不同 step 会落到
-#   不同片段 —— 单步仍只学 513 行，但跨步累积能覆盖整条序列。
-#   仍是 hash 而非 RNG，(step, sample) 固定则窗口固定，可复现。
-#   原值：DRAFT_COLLECT_WINDOW_MODE=${DRAFT_COLLECT_WINDOW_MODE:-front}
 DRAFT_COLLECT_WINDOW_MODE=${DRAFT_COLLECT_WINDOW_MODE:-random}
 DRAFT_COLLECT_SAMPLE_RATE=${DRAFT_COLLECT_SAMPLE_RATE:-1.0}
 
-# ===== V3 draft LR scheduler（字段在 model.eagle3 下，与 draft_optim_* 同处）=====
-# 注意 warmup 按 **draft optimizer step** 计，不是 actor step：
-#   总 draft step = (ACTOR_TRAINING_STEPS / k) x DRAFT_STEPS_PER_TRIGGER
-#   本配置 30/5 x 10 = 60 步 —— 用 SpeCo 的 warmup=200 会让 LR 全程爬不到头，
-#   故默认 constant。要试 cosine 请同时把 warmup 调到总步数的 10% 量级。
 DRAFT_LR_SCHEDULER_TYPE=${DRAFT_LR_SCHEDULER_TYPE:-constant}
 DRAFT_LR_WARMUP_STEPS=${DRAFT_LR_WARMUP_STEPS:-0}
 DRAFT_LR_DECAY_STEPS=${DRAFT_LR_DECAY_STEPS:-60}
 DRAFT_LR_MIN_RATIO=${DRAFT_LR_MIN_RATIO:-0.0}
 
-# ===== 数据 / batch / 调度 =====
+# Data and batch settings.
 TRAIN_FILE=${TRAIN_FILE:-/home/t00972278/dataset/dapo-math-17k/dapo-math-17k.parquet}
 VAL_FILE=${VAL_FILE:-/home/t00972278/dataset/dapo-math-17k/test.parquet}
 
-# DATA_SHUFFLE / DATA_SEED : 训练集采样顺序（verl/trainer/ppo/utils.py:158-165）。
-#   shuffle=True  -> RandomSampler(generator=torch.Generator())，seed 非 None 时 manual_seed
-#   shuffle=False -> SequentialSampler，严格按 parquet 行序，seed 被忽略
-#
-# 注意 seed=null（改这里之前的默认）并不等于「每次随机」：torch.Generator() 不
-# manual_seed 时初始 seed 是固定的 67280421310721，跨进程一致，所以之前每轮拿到的
-# 是同一个打乱顺序。指定 DATA_SEED 的作用不是「让它变可复现」（本来就可复现），
-# 而是换到另一个同样可复现的顺序。想再换一个顺序就改 DATA_SEED 的值。
 DATA_SHUFFLE=${DATA_SHUFFLE:-True}
 DATA_SEED=${DATA_SEED:-1234}
 max_prompt_length=${MAX_PROMPT_LENGTH:-512}
 max_response_length=${MAX_RESPONSE_LENGTH:-8192}
 
-train_prompt_bsz=${TRAIN_BATCH_SIZE:-32}            # rollout 每步的 prompt 条数
-train_prompt_mini_bsz=${PPO_MINI_BATCH_SIZE:-8}     # actor 一次 update 的 prompt 条数（内部 x ROLLOUT_N）
+train_prompt_bsz=${TRAIN_BATCH_SIZE:-32}
+train_prompt_mini_bsz=${PPO_MINI_BATCH_SIZE:-8}
 ACTOR_PPO_MICRO_BATCH_SIZE_PER_GPU=${ACTOR_PPO_MICRO_BATCH_SIZE_PER_GPU:-8}
 
 n_resp_per_prompt=${ROLLOUT_N:-8}
 actor_lr=${ACTOR_LR:-1e-6}
 total_epochs=${TOTAL_EPOCHS:-1}
-# v3: total == actor（_initialize_serial_training_config 会以 actor_training_steps 为准）
 total_training_steps=${TOTAL_TRAINING_STEPS:-${ACTOR_TRAINING_STEPS}}
-save_freq=${SAVE_FREQ:--1}      # 首轮验证不落 ckpt；正式跑改回 10
+save_freq=${SAVE_FREQ:--1}
 test_freq=${TEST_FREQ:--1}
 ppo_max_token_len=$((max_prompt_length + max_response_length))
 
-# ===== 并行度 =====
+# Parallel settings.
 train_tp=${TRAIN_TP:-4}
-train_pp=1                      # EAGLE3 门禁：PP 必须为 1
-train_cp=1                      # EAGLE3 门禁：CP 必须为 1
+train_pp=1
+train_cp=1
 train_sp=${TRAIN_SP:-True}
 train_ep=1
 train_etp=1
@@ -227,18 +107,16 @@ project_name=${PROJECT_NAME:-verl_eagle3}
 experiment_name=${EXPERIMENT_NAME:-qwen3_8b_eagle3_serial_v3}
 CKPTS_DIR=${CKPTS_DIR:-"/home/t00972278/verl/ckpts/${project_name}/${experiment_name}"}
 
-# ===== profiling：首轮验证默认关（看曲线不看 trace）；要开设 PROFILE_STEPS="[2,3]" =====
 PROFILE_STEPS=${PROFILE_STEPS:-[2]}
 PROFILE_ROLLOUT=${PROFILE_ROLLOUT:-False}
 PROFILE_ACTOR=${PROFILE_ACTOR:-False}
 PROFILE_SAVE_PATH=${PROFILE_SAVE_PATH:-/home/t00972278/desk/eagle3_train/eagle3_result/profile_eagle3/with-stack/gen-tp1-only}
 
-# ===== 指标持久化 =====
 export VERL_FILE_LOGGER_ROOT="/home/t00972278/desk/eagle3_train/eagle3_result/logs/metrics"
 export TENSORBOARD_DIR="/home/t00972278/desk/eagle3_train/eagle3_result/logs/tb/${experiment_name}"
 TRAINER_LOGGER='["console","file","tensorboard"]'
 
-# ===== 参数配置记录：把本次 run 的完整配置落盘，便于对照实验归档 =====
+# Run metadata.
 RUN_CONFIG_DIR="/home/t00972278/desk/eagle3_train/eagle3_result/run_configs"
 mkdir -p "${RUN_CONFIG_DIR}"
 RUN_TAG="$(date +%Y%m%d_%H%M%S)"
@@ -250,9 +128,11 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
     echo "policy      : ${POLICY_PATH}"
     echo "draft       : ${DRAFT_PATH}"
     echo "serial      : actor_steps=${ACTOR_TRAINING_STEPS} k=${ACTOR_STEPS_PER_DRAFT_STEP}"
-    echo "collect     : max_samples/rank=${DRAFT_COLLECT_MAX_SAMPLES} max_tokens/rank=${DRAFT_COLLECT_MAX_TOKENS} window=${DRAFT_COLLECT_WINDOW_ROWS}(+1) mode=${DRAFT_COLLECT_WINDOW_MODE} rate=${DRAFT_COLLECT_SAMPLE_RATE} 长度门=$((DRAFT_COLLECT_WINDOW_ROWS + 1))"
+    echo "collect     : max_samples/rank=${DRAFT_COLLECT_MAX_SAMPLES} max_tokens/rank=${DRAFT_COLLECT_MAX_TOKENS}"
+    echo "collect     : window=${DRAFT_COLLECT_WINDOW_ROWS}(+1) mode=${DRAFT_COLLECT_WINDOW_MODE} rate=${DRAFT_COLLECT_SAMPLE_RATE} min_response_rows=$((DRAFT_COLLECT_WINDOW_ROWS + 1))"
     echo "draft       : tp=${DRAFT_TP} lr=${DRAFT_LR} deferred_chunk=${DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU} ttt=${TTT_LENGTH}"
-    echo "draft_inner : steps_per_trigger=${DRAFT_STEPS_PER_TRIGGER} batch_per_gpu=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU} (总 draft step = ${ACTOR_TRAINING_STEPS}/${ACTOR_STEPS_PER_DRAFT_STEP} x ${DRAFT_STEPS_PER_TRIGGER})"
+    echo "draft_inner : steps_per_trigger=${DRAFT_STEPS_PER_TRIGGER} batch_per_gpu=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU}"
+    echo "draft_inner : total_updates=${ACTOR_TRAINING_STEPS}/${ACTOR_STEPS_PER_DRAFT_STEP}x${DRAFT_STEPS_PER_TRIGGER}"
     echo "draft_sched : type=${DRAFT_LR_SCHEDULER_TYPE} warmup=${DRAFT_LR_WARMUP_STEPS} decay=${DRAFT_LR_DECAY_STEPS} min_ratio=${DRAFT_LR_MIN_RATIO}"
     echo "vocab       : compression=${ENABLE_VOCAB_COMPRESSION} draft_vocab=${DRAFT_VOCAB_SIZE}"
     echo "rollout     : spec_decode=${EAGLE3_ENABLE_ROLLOUT} num_spec_tokens=${NUM_SPEC_TOKENS} n=${n_resp_per_prompt} gen_tp=${gen_tp}"
@@ -269,6 +149,7 @@ RUN_CONFIG_FILE="${RUN_CONFIG_DIR}/${experiment_name}_${RUN_TAG}.txt"
 
 ########################### parameter arrays ###########################
 
+# Hydra overrides.
 DATA=(
     data.train_files="['$TRAIN_FILE']"
     data.val_files="['$VAL_FILE']"
@@ -317,7 +198,6 @@ ALGORITHM=(
     algorithm.adv_estimator=grpo
     algorithm.use_kl_in_reward=False
     algorithm.kl_ctrl.kl_coef=0.0
-    # ===== EAGLE3 串行训练 V3 =====
     +algorithm.eagle3.actor_steps_per_draft_step=${ACTOR_STEPS_PER_DRAFT_STEP}
 )
 
@@ -331,18 +211,11 @@ ACTOR=(
     actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${ppo_max_token_len}
     actor_rollout_ref.actor.ppo_mini_batch_size=${train_prompt_mini_bsz}
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=${ACTOR_PPO_MICRO_BATCH_SIZE_PER_GPU}
-    # v3: deferred draft 训练的窗口分块大小（见上方参数说明）
-    # 用 ++ 而非 +：这些 key 不在 yaml 里（只在 ActorConfig dataclass 中），
-    # 单 + 是"新增"，命令行再传一次同名 key 会报 "An item is already at ..."。
-    # ++ 是"新增或覆盖"，脚本设默认值、命令行仍可覆盖，两者不打架。
     ++actor_rollout_ref.actor.draft_ppo_micro_batch_size_per_gpu=${DRAFT_PPO_MICRO_BATCH_SIZE_PER_GPU}
-    # v3 P1-2: 每次触发的 optimizer step 数 / 每步抽样窗口数
     ++actor_rollout_ref.actor.draft_steps_per_trigger=${DRAFT_STEPS_PER_TRIGGER}
     ++actor_rollout_ref.actor.draft_train_batch_size_per_gpu=${DRAFT_TRAIN_BATCH_SIZE_PER_GPU}
-    # v3 采集配额（见上方说明；两者取先到者）
     ++actor_rollout_ref.actor.draft_collect_max_samples_per_replica=${DRAFT_COLLECT_MAX_SAMPLES}
     ++actor_rollout_ref.actor.draft_collect_max_tokens_per_replica=${DRAFT_COLLECT_MAX_TOKENS}
-    # v3 采集窗口形状（window_rows 同时是长度门）
     ++actor_rollout_ref.actor.draft_collect_window_train_rows=${DRAFT_COLLECT_WINDOW_ROWS}
     ++actor_rollout_ref.actor.draft_collect_window_mode=${DRAFT_COLLECT_WINDOW_MODE}
     ++actor_rollout_ref.actor.draft_collect_sample_rate=${DRAFT_COLLECT_SAMPLE_RATE}
@@ -398,20 +271,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp}
     actor_rollout_ref.rollout.enforce_eager=${ENFORCE_EAGER:-False}
     actor_rollout_ref.rollout.enable_chunked_prefill=True
-    # ---- 直通 vLLM 引擎的两个参数（verl 的 rollout 配置里没有对应字段，
-    #      只能走 engine_kwargs.vllm 透传；已用 --cfg job --resolve 验证过链路）----
-    # draft 侧采样方式：显式写出来只是把 vLLM 的字段默认值固化下来。
-    #   /workspace/vllm/vllm/config/speculative.py:255 本就是 greedy，而
-    #   build_eagle3_speculative_config（vllm_rollout/utils.py:853）从不传这个 key，
-    #   所以此前运行时的实际值已经是 greedy —— **不要期待任何性能变化**。
-    #   写进来是为了：① review 时不必再去 vLLM 源码找默认值；② 将来 vLLM 若改了
-    #   默认值（如升级后变 gumbel），我们的行为不会跟着漂。
-    #   verl-SpeCo 在 vllm_runtime.py:553 同样硬编码 greedy，此项不是两边的差异来源。
-    #   唯一消费点：vllm/v1/worker/gpu/spec_decode/eagle/speculator.py:109
     # +actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config.draft_sample_method=${DRAFT_SAMPLE_METHOD:-greedy}
-    # 异步调度：vLLM SchedulerConfig 的字段，默认 None（即不启用）。开启后调度与
-    #   模型前向重叠，可掩盖部分 host 侧调度开销。verl 全仓未涉及此参数，故走透传。
-    #   默认这里给 True —— 若怀疑它引入不稳定，export ASYNC_SCHEDULING=False 关掉。
     # +actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=${ASYNC_SCHEDULING:-True}
     # actor_rollout_ref.rollout.full_determinism=true
     # actor_rollout_ref.rollout.seed=42

@@ -35,7 +35,6 @@ logger = logging.getLogger(__name__)
 
 _NUM_LOCAL_EXPERTS_MODEL_TYPES = {"gpt_oss", "mixtral"}
 
-
 @deprecated("verl.utils.metric.reduce_metrics")
 def reduce_metrics(metrics: dict[str, list[Any]]) -> dict[str, Any]:
     """
@@ -55,7 +54,6 @@ def reduce_metrics(metrics: dict[str, list[Any]]) -> dict[str, Any]:
     from verl.utils.metric import reduce_metrics
 
     return reduce_metrics(metrics)
-
 
 def _compute_response_info(batch: DataProto) -> dict[str, Any]:
     """
@@ -91,12 +89,10 @@ def _compute_response_info(batch: DataProto) -> dict[str, Any]:
         response_length=response_length,
     )
 
-
 def _get_nested_attr(obj: Any, name: str) -> Any:
     if hasattr(obj, "get"):
         return obj.get(name)
     return getattr(obj, name, None)
-
 
 def get_hf_config_override_kwargs(override_config: Any) -> dict[str, Any]:
     if isinstance(override_config, DictConfig):
@@ -107,12 +103,10 @@ def get_hf_config_override_kwargs(override_config: Any) -> dict[str, Any]:
         return override_config["model_config"]
     return override_config
 
-
 def _get_config_value(config: Any, key: str, default: Any = None) -> Any:
     if hasattr(config, "get"):
         return config.get(key, default)
     return getattr(config, key, default)
-
 
 def infer_moe_num_experts(model_config: Any) -> int | None:
     """Infer the global number of routed experts from an in-memory config-like object."""
@@ -147,7 +141,6 @@ def infer_moe_num_experts(model_config: Any) -> int | None:
                 return int(value)
     return None
 
-
 def infer_rollout_moe_num_experts(model_config: Any) -> int | None:
     """Infer rollout MoE num_experts, loading the HF config only when needed."""
     num_experts = infer_moe_num_experts(model_config)
@@ -171,7 +164,6 @@ def infer_rollout_moe_num_experts(model_config: Any) -> int | None:
     if override_config:
         update_model_config(hf_config, override_config)
     return infer_moe_num_experts(hf_config)
-
 
 def _compute_rollout_moe_load_balance_metrics_from_counts(
     load_counts: torch.Tensor | None,
@@ -200,7 +192,6 @@ def _compute_rollout_moe_load_balance_metrics_from_counts(
     metrics[f"{prefix}/avg_vio/max"] = avg_vio.max().detach().item()
     metrics[f"{prefix}/avg_vio/avg"] = avg_vio.mean().detach().item()
     return metrics
-
 
 def _compute_rollout_moe_load_counts(
     routed_experts: torch.Tensor | None,
@@ -270,7 +261,6 @@ def _compute_rollout_moe_load_counts(
         ]
     )
 
-
 def compute_rollout_moe_load_balance_metrics(
     routed_experts: torch.Tensor | None,
     response_mask: torch.Tensor | None,
@@ -284,7 +274,6 @@ def compute_rollout_moe_load_balance_metrics(
         num_experts=num_experts,
     )
     return _compute_rollout_moe_load_balance_metrics_from_counts(load_counts, prefix=prefix)
-
 
 def get_metric_data_with_optional_routed_experts(
     keys: list[str],
@@ -307,7 +296,6 @@ def get_metric_data_with_optional_routed_experts(
         accumulator.defer_routed_experts_retry(global_steps, moe_lb_metrics_interval)
         accumulator.warn_skip_once("missing_routed_experts", f"Skipping rollout MoE load-balance metrics: {exc}")
         return kv_batch_get(keys=keys, partition_id=partition_id, select_fields=fields)
-
 
 def compute_moe_lb_metrics(
     metrics_batch: DataProto,
@@ -335,7 +323,6 @@ def compute_moe_lb_metrics(
             "Skipping rollout MoE load-balance metrics because no routed expert counts were found.",
         )
     return metrics
-
 
 class RolloutMoELoadBalanceMetricsAccumulator:
     """Accumulate rollout MoE routed expert counts across a logging interval."""
@@ -425,7 +412,6 @@ class RolloutMoELoadBalanceMetricsAccumulator:
         self.reset()
         return metrics
 
-
 def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str, Any]:
     """
     Computes various metrics from a batch of data for PPO training.
@@ -455,10 +441,6 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
     sequence_score = batch.batch["token_level_scores"].sum(-1)
     sequence_reward = batch.batch["token_level_rewards"].sum(-1)
 
-    # 串行 Draft 步不跑 _compute_advantage（trainer_base.py:854-869 只做 reward +
-    # _balance_batch），batch 里没有 advantages/returns。缺字段就跳过依赖它们的那几项，
-    # 而不是让整个指标统计崩掉 —— 与本文件 compute_variance_proxy_metrics 的
-    # 「缺字段即 return {}」既有惯例一致。
     has_adv = "advantages" in batch.batch and "returns" in batch.batch
 
     max_prompt_length = batch.batch["prompts"].shape[-1]
@@ -515,10 +497,6 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
             logger.warning("Response mask is all False, returning default return metrics")
             returns_mean = returns_max = returns_min = float("nan")
     else:
-        # 串行 Draft 步：advantages/returns 本就不适用（不是"算出来是空"），
-        # 所以这里**不复用**上面那两条 "Response mask is all False" 警告，避免误导排查。
-        # 下方 metrics 字典也不会发出对应的 6 个键。
-        # valid_returns 仍需定义：use_critic 分支要读它的 .numel()。
         valid_returns = torch.empty(0, device=response_mask.device)
         adv_mean = adv_max = adv_min = float("nan")
         returns_mean = returns_max = returns_min = float("nan")
@@ -577,8 +555,6 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
         "critic/rewards/mean": reward_mean,
         "critic/rewards/max": reward_max,
         "critic/rewards/min": reward_min,
-        # adv / returns —— 串行 Draft 步没有这两个字段，本步直接不发出这 6 个键
-        # （指标序列表现为断点，语义是"本步不适用"，比发 NaN 更准确）。
         **(
             {
                 "critic/advantages/mean": adv_mean,
@@ -630,7 +606,6 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
 
     return metrics
 
-
 def compute_timing_metrics(batch: DataProto, timing_raw: dict[str, float]) -> dict[str, Any]:
     """
     Computes timing metrics for different processing stages in PPO training.
@@ -674,7 +649,6 @@ def compute_timing_metrics(batch: DataProto, timing_raw: dict[str, float]) -> di
         },
     }
 
-
 def compute_throughout_metrics(batch: DataProto, timing_raw: dict[str, float], n_gpus: int) -> dict[str, Any]:
     """
     Computes throughput metrics for PPO training.
@@ -709,7 +683,6 @@ def compute_throughout_metrics(batch: DataProto, timing_raw: dict[str, float], n
         "perf/time_per_step": time,
         "perf/throughput": total_num_tokens / (time * n_gpus),
     }
-
 
 def compute_spec_decode_metrics(
     spec_drafts,
@@ -761,7 +734,6 @@ def compute_spec_decode_metrics(
         "rollout/spec_accept_length": float(sum(per_sample_accept_length) / n),
     }
 
-
 def compute_draft_metrics(
     metrics: dict[str, Any] | None = None,
     spec_drafts=None,
@@ -799,7 +771,6 @@ def compute_draft_metrics(
         out["eagle3/spec_accept_length"] = spec["rollout/spec_accept_length"]
         out["eagle3/spec_accept_rate"] = spec["rollout/spec_accept_rate"]
     return out
-
 
 def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float = None) -> dict[str, float]:
     """
@@ -914,7 +885,6 @@ def compute_variance_proxy_metrics(batch: DataProto, gradient_norm: float = None
 
     return metrics
 
-
 def bootstrap_metric(
     data: list[Any],
     subset_size: int,
@@ -969,7 +939,6 @@ def bootstrap_metric(
     ]
     return result
 
-
 def calc_maj_val(data: list[dict[str, Any]], vote_key: str, val_key: str) -> float:
     """
     Calculate a value based on majority voting.
@@ -1004,7 +973,6 @@ def calc_maj_val(data: list[dict[str, Any]], vote_key: str, val_key: str) -> flo
     maj_val = vote2vals[maj_vote][0]
 
     return maj_val
-
 
 def process_validation_metrics(
     data_sources: list[str], sample_uids: list[str], infos_dict: dict[str, list[Any]], seed: int = 42

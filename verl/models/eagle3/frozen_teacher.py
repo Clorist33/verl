@@ -55,7 +55,6 @@ import torch.nn.functional as F
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
-
 class FrozenTeacherHead:
     """Applies a detached ``(draft_vocab, H)`` weight to stashed hidden states.
 
@@ -103,7 +102,6 @@ class FrozenTeacherHead:
             f"{self.nbytes() / 1024**2:.1f} MB)"
         )
 
-
 def _default_gather(shard: torch.Tensor, tp_size: int) -> list:
     """All-gather ``shard`` across the tensor-model-parallel group."""
     import torch.distributed as dist
@@ -112,7 +110,6 @@ def _default_gather(shard: torch.Tensor, tp_size: int) -> list:
     out = [torch.empty_like(shard) for _ in range(tp_size)]
     dist.all_gather(out, shard.contiguous(), group=mpu.get_tensor_model_parallel_group())
     return out
-
 
 def select_draft_vocab_rows(
     weight_shard: torch.Tensor,
@@ -189,7 +186,6 @@ def select_draft_vocab_rows(
         raise ValueError("eagle3: t2d selects zero draft-vocab rows; the mapping is empty or misaligned")
     return rows.contiguous()
 
-
 def build_frozen_teacher_head(
     weight_shard: torch.Tensor,
     t2d: torch.Tensor,
@@ -209,7 +205,7 @@ def build_frozen_teacher_head(
     if dtype is not None:
         rows = rows.to(dtype)
     head = FrozenTeacherHead(rows, source_step=global_step)
-    logger.warning(
+    logger.debug(
         "[DRAFT-TEACHER] frozen lm_head snapshot at step %s: %s", global_step, head
     )
     return head

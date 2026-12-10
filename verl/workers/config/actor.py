@@ -45,7 +45,6 @@ __all__ = [
     "MindSpeedActorConfig",
 ]
 
-
 @dataclass
 class RouterReplayConfig(BaseConfig):
     """Configuration for router replay in MoE models.
@@ -74,7 +73,6 @@ class RouterReplayConfig(BaseConfig):
         if self.mode not in valid_modes:
             raise ValueError(f"Invalid router_replay mode: {self.mode}. Must be one of {valid_modes}")
 
-
 @dataclass
 class PolicyLossConfig(BaseConfig):
     """Configuration for policy loss computation.
@@ -98,7 +96,6 @@ class PolicyLossConfig(BaseConfig):
     kl_cov_ratio: float = 0.0002
     ppo_kl_coef: float = 0.1
     rollout_correction: RolloutCorrectionConfig = field(default_factory=RolloutCorrectionConfig)
-
 
 @dataclass
 class ActorConfig(BaseConfig):
@@ -153,37 +150,21 @@ class ActorConfig(BaseConfig):
     ppo_micro_batch_size_per_gpu: Optional[int] = None
     ppo_infer_micro_batch_size_per_gpu: Optional[int] = None
 
-    # === Draft 专用参数（可选，用于串行训练）===
-    # 如果不设置，Draft 将使用 Actor 的参数（向后兼容）
     draft_ppo_mini_batch_size: Optional[int] = None
     draft_ppo_micro_batch_size: Optional[int] = None  # deprecate
     draft_ppo_micro_batch_size_per_gpu: Optional[int] = None
     draft_ppo_infer_micro_batch_size_per_gpu: Optional[int] = None
 
-    # === V3 延后训练的 SpeCo 式内循环（P1-2）===
-    # 一次 draft 触发做 draft_steps_per_trigger 次独立 optimizer step，每次从本步
-    # 采集的窗口池随机采 draft_train_batch_size_per_gpu 个窗口（无放回，跨步重采）。
-    # 对标 verl-SpeCo speco_base.yaml 的 training.step=10 / batch_size_per_gpu=4。
     draft_steps_per_trigger: int = 10
     draft_train_batch_size_per_gpu: int = 4
 
     # === Draft LR scheduler ===
-    # 字段已于 20260829 迁到 Eagle3Config（model.eagle3.draft_lr_*），与
-    # draft_optim_lr/weight_decay/clip_grad 同处一个配置对象。原因：调度器由
-    # engine_support.setup_eagle3_training 构建，它只拿得到 engine.model_config.eagle3，
-    # 读不到 ActorConfig —— 定义在这里的四个字段从来没有被读到过，
-    # _build_draft_lr_scheduler 一直在吃 "constant"+warmup=0 的 fallback 并返回 None。
 
-    # === V3 采集计划配置面板（#4，对标 SpeCo speco_base.yaml:58-66）===
-    # 通过 ++actor_rollout_ref.actor.draft_collect_window_train_rows=N 等方式在脚本里覆盖。
-    # None = 回退到 collect_plan.py 的 DEFAULT_*（唯一真相来源，与 SpeCo 对齐）。
-    # 这里刻意不复写具体数值：engine_workers._eagle3_collect_config 直接 import
-    # 那些常量，注释里再抄一遍只会随时间漂移。
-    draft_collect_window_train_rows: Optional[int] = None    # 同时是长度门（N+1 行）
+    draft_collect_window_train_rows: Optional[int] = None
     draft_collect_window_mode: Optional[str] = None          # "front" | "random"
-    draft_collect_sample_rate: Optional[float] = None        # <1.0 按 hash 丢弃候选
-    draft_collect_max_samples_per_replica: Optional[int] = None   # 每 rank 每步窗口数上限
-    draft_collect_max_tokens_per_replica: Optional[int] = None    # 每 rank 每步行数上限
+    draft_collect_sample_rate: Optional[float] = None
+    draft_collect_max_samples_per_replica: Optional[int] = None
+    draft_collect_max_tokens_per_replica: Optional[int] = None
 
     use_dynamic_bsz: bool = False
     ppo_max_token_len_per_gpu: int = 16384
@@ -289,7 +270,6 @@ class ActorConfig(BaseConfig):
                 f"'{name}.{param}' because only '*_{param_per_gpu}' is supported (the former is deprecated)."
             )
 
-
 @dataclass
 class McoreActorConfig(ActorConfig):
     """Configuration for Megatron actor models.
@@ -316,7 +296,6 @@ class McoreActorConfig(ActorConfig):
         """Validate FSDP actor configuration parameters."""
         super().__post_init__()
         self.engine = self.megatron
-
 
 @dataclass
 class FSDPActorConfig(ActorConfig):
@@ -370,7 +349,6 @@ class FSDPActorConfig(ActorConfig):
                 "When using sequence parallelism for actor/ref policy, you must enable `use_remove_padding`."
             )
 
-
 @dataclass
 class VeOmniActorConfig(ActorConfig):
     """Configuration for VeOmni actor models.
@@ -401,7 +379,6 @@ class VeOmniActorConfig(ActorConfig):
                 "actor.use_remove_padding=True or router_replay.mode='disabled'."
             )
 
-
 @dataclass
 class TorchTitanActorConfig(ActorConfig):
     """Configuration for TorchTitan actor models.
@@ -424,7 +401,6 @@ class TorchTitanActorConfig(ActorConfig):
         """Validate TorchTitan actor configuration parameters."""
         super().__post_init__()
         self.engine = self.torchtitan
-
 
 @dataclass
 class MindSpeedActorConfig(ActorConfig):
